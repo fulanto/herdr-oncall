@@ -356,6 +356,13 @@ function chosenLabel(options, send) {
   return option ? `${option.key}. ${option.label}` : send;
 }
 
+// The card as it stands after a tap: without its buttons, so it cannot be
+// pressed twice, or with them back (`usable`) when the tap was not typed
+// anywhere and did not use the card up.
+function tappedCard(record, note, usable = false) {
+  return feishuCard({ text: record.text ?? "", options: usable ? record.options : [], note, keep: usable });
+}
+
 function onCardAction(event, deps) {
   const operator = event?.operator?.open_id;
   if (!deps.openId || operator !== deps.openId) {
@@ -380,20 +387,21 @@ function onCardAction(event, deps) {
   }
   const channel = feishuChannel(deps.creds, deps.openId, deps);
   const label = chosenLabel(record.options, send);
-  const card = (note) => feishuCard({ text: record.text ?? "", note });
   const updateCard = deps.updateCard ?? updateFeishuCard;
   // The buttons go at once, so the card cannot be pressed twice; once the
-  // reply has landed (or been refused as stale) the card says which.
-  const ack = async (text) => {
+  // reply has landed (or been refused as stale) the card says which. A tap
+  // that was not typed anywhere and did not use the card up (`usable`) gets
+  // its buttons back under what happened.
+  const ack = async (text, { usable } = {}) => {
     try {
-      await updateCard(deps.creds, messageId, card(`${label}\n${text}`));
+      await updateCard(deps.creds, messageId, tappedCard(record, `${label}\n${text}`, usable));
     } catch (error) {
       console.error(`feishu card update failed: ${describeError(error)}`);
       await channel.reply(text);
     }
   };
   return {
-    response: { ...toast("info", "sending"), card: { type: "raw", data: card(`${label}\nsending`) } },
+    response: { ...toast("info", "sending"), card: { type: "raw", data: tappedCard(record, `${label}\nsending`) } },
     work: () => finishDelivery({ ...record, explicit: true }, textParts(send), { ...deps, channel, ack }),
   };
 }

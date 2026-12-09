@@ -604,16 +604,45 @@ export function claudePendingCalls(records, { sidechain = false } = {}) {
   return calls;
 }
 
+// Codex's request_user_input_async (0.173.0) asks without waiting: the call
+// gets `{"accepted":true}` in the same second and the turn goes on, with the
+// question folded into two lines above the prompt box. Its answer arrives
+// later as a user message: the folded-out question's own reply
+// (`<send_user_message_question_reply>`, every question of the call written
+// together) or whatever is sent from the prompt box. So this one call is open
+// until the user's next message, not until its output (codexAskedCalls).
+const CODEX_ASKS_BY_MESSAGE = "request_user_input_async";
+
+function codexUserMessage(record) {
+  const payload = record?.payload ?? {};
+  return (
+    (record?.type === "response_item" && payload.type === "message" && payload.role === "user") ||
+    (record?.type === "event_msg" && payload.type === "user_message")
+  );
+}
+
+function codexCallInput(payload) {
+  if (payload.type !== "function_call") {
+    return { text: String(payload.input ?? "") };
+  }
+  try {
+    return JSON.parse(payload.arguments);
+  } catch {
+    return {};
+  }
+}
+
 // Codex: the calls since the turn started (`task_started`) with no output
-// carrying their call_id. A `task_complete` after the last start means the
-// turn is over and nothing is open.
+// carrying their call_id. A `task_complete` or a `turn_aborted` after the last
+// start means the turn is over and nothing is open. A question asked by
+// message is never one of them: its output says nothing about its answer.
 export function codexPendingCalls(records) {
   const answered = new Set();
   const calls = [];
   for (let i = records.length - 1; i >= 0; i--) {
     const { type } = records[i] ?? {};
     const payload = records[i]?.payload ?? {};
-    if (type === "event_msg" && payload.type === "task_complete") {
+    if (type === "event_msg" && (payload.type === "task_complete" || payload.type === "turn_aborted")) {
       return [];
     }
     if (type === "event_msg" && payload.type === "task_started") {
@@ -624,18 +653,30 @@ export function codexPendingCalls(records) {
     }
     if (/_output$/.test(payload.type ?? "") && payload.call_id) {
       answered.add(payload.call_id);
-    } else if ((payload.type === "function_call" || payload.type === "custom_tool_call") && !answered.has(payload.call_id)) {
-      let input = {};
-      if (payload.type === "function_call") {
-        try {
-          input = JSON.parse(payload.arguments);
-        } catch {
-          input = {};
-        }
-      } else {
-        input = { text: String(payload.input ?? "") };
+    } else if ((payload.type === "function_call" || payload.type === "custom_tool_call") && payload.name !== CODEX_ASKS_BY_MESSAGE) {
+      if (!answered.has(payload.call_id)) {
+        calls.unshift({ id: payload.call_id, name: payload.name, input: codexCallInput(payload) });
       }
-      calls.unshift({ id: payload.call_id, name: payload.name, input });
+    }
+  }
+  return calls;
+}
+
+// Codex: the questions asked by message that no user message has followed,
+// oldest first, marked `waits: "message"`. Nothing else closes one. The turn
+// ending does not: a main session that puts its watching in the background
+// asks and ends the turn at once, the question is off the screen a second
+// later, and the answer is as wanted as before. So this does not stop at the
+// turn's edges, only at the last thing the user said.
+export function codexAskedCalls(records) {
+  const calls = [];
+  for (let i = records.length - 1; i >= 0; i--) {
+    if (codexUserMessage(records[i])) {
+      break;
+    }
+    const payload = records[i]?.payload ?? {};
+    if (records[i]?.type === "response_item" && payload.type === "function_call" && payload.name === CODEX_ASKS_BY_MESSAGE) {
+      calls.unshift({ id: payload.call_id, name: payload.name, input: codexCallInput(payload), waits: "message" });
     }
   }
   return calls;
@@ -757,12 +798,8 @@ export function describeCall(agent, call) {
       const file = patch.match(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/m)?.[1] ?? "";
       return [{ text: `Patch\n${firstLines(patch, 30)}`, witness: basename(file.trim()) }];
     }
-    if (name === "request_user_input_async") {
-      return (input.questions ?? []).map((question) => ({
-        text: [question.title, "", ...(question.options ?? []).map((option, index) => `${index + 1}. ${option}`)].join("\n"),
-        witness: question.title,
-        asks: true,
-      }));
+    if (name === CODEX_ASKS_BY_MESSAGE) {
+      return (input.questions ?? []).map((question) => ({ text: questionText(question.title, question.options ?? []), witness: question.title, asks: true }));
     }
   }
   return [];
@@ -786,8 +823,11 @@ function squash(text) {
 // command too. `by` names the subagent whose transcript `records` is, as the
 // dialog itself does ("Bash command · from the code-writer agent").
 export function pendingDialog(agent, records, screen, { by, sidechain = false } = {}) {
-  const calls =
-    agent === "claude" ? claudePendingCalls(records, { sidechain }) : agent === "codex" ? codexPendingCalls(records) : [];
+  // A question asked by message draws no dialog (askedQuestion is where it is
+  // looked up) and is not among these calls: an approval that comes up under
+  // it, with the question's title still in the transcript above, is not about
+  // that call.
+  const calls = agent === "claude" ? claudePendingCalls(records, { sidechain }) : agent === "codex" ? codexPendingCalls(records) : [];
   for (const where of [squash(blockedSnippet(screen)), squash(screen)]) {
     for (const call of calls) {
       for (const candidate of describeCall(agent, call)) {
@@ -870,6 +910,61 @@ export function sessionDialogBody(paneId, screen, options) {
   return sessionDialog(paneId, screen, options)?.body;
 }
 
+// The question a Codex pane asked by message and has no answer to yet (see
+// CODEX_ASKS_BY_MESSAGE): `call`, the identity a reply is checked against, and
+// `questions`, each with its `title`, its `options` (none for a question that
+// takes only free text) and the `text` a ping shows for it. Undefined when the
+// pane is not Codex, its session cannot be found, or nothing is asked. The
+// screen has no part in it: folded up, the question is two lines that name
+// neither the question nor its choices, and once the turn ends it is not on
+// the screen at all. Nor has herdr's status: the question waits for as long
+// as no user message has followed it (codexAskedCalls).
+export function askedQuestion(paneId, { run = runHerdr, env = process.env } = {}) {
+  const session = paneSession(paneId, { run, env });
+  if (session?.agent !== "codex") {
+    return undefined;
+  }
+  const file = sessionFile(session, env);
+  const open = file ? codexAskedCalls(readSessionTail(file))[0] : undefined;
+  const asked = Array.isArray(open?.input?.questions) ? open.input.questions : [];
+  if (!asked.length) {
+    return undefined;
+  }
+  const texts = describeCall("codex", open);
+  return {
+    call: { agent: "codex", file, id: open.id, name: open.name, asks: true, sidechain: false, waits: open.waits },
+    questions: asked.map((question, index) => askedItem(question, texts[index].text)),
+  };
+}
+
+function askedItem(question, text) {
+  return {
+    title: String(question?.title ?? ""),
+    options: (Array.isArray(question?.options) ? question.options : []).map(String),
+    text,
+  };
+}
+
+// A question as a ping shows it: its title, and its choices numbered under it
+// when it has any. A question may come with none, and then it is its title.
+function questionText(title, options) {
+  const choices = options.map((option, index) => `${index + 1}. ${option}`);
+  return (choices.length ? [title, "", ...choices] : [title]).join("\n");
+}
+
+// What a ping shows for question `item` of a question asked by message
+// (`questions` as askedQuestion gives them), and the buttons under it: one per
+// choice, numbered as the ping lists them. A button's number is what a tap
+// sends back to this plugin, never a key for the pane: the choice goes in as
+// its own words.
+export function askedPing(questions, item = 0) {
+  const question = questions[item];
+  return {
+    body: questionText(question.title, question.options),
+    options: question.options.slice(0, 9).map((option, index) => ({ key: String(index + 1), send: String(index + 1), label: option.slice(0, 96) })),
+  };
+}
+
 // Whether a call a ping was about is still waiting: "open" (no result yet, so
 // whatever dialog it raised has not been answered), "answered" (it has a
 // result: approved and run, or refused), or "unknown" (the record cannot be
@@ -877,32 +972,58 @@ export function sessionDialogBody(paneId, screen, options) {
 // screen. Claude Code writes the call when the model emits it and its result
 // only once the dialog is answered and the tool has run; Codex the same with
 // its call_id and a `*_output`.
+//
+// A question Codex asked by message (`waits: "message"`) has its output at
+// once, and its answer is whatever the user says next: it is answered by the
+// first user message after it, and by nothing else. The turn ending does not
+// answer it. Codex takes the question off the screen then, and the tool's
+// contract is still that the reply arrives as a new message, so its ping can
+// be answered for as long as no message has followed.
 export function callState(call) {
   if (!call?.file || !call?.id) {
     return "unknown";
   }
   const records = readSessionTail(call.file, call.sidechain ? SUBAGENT_TAIL_BYTES : TAIL_BYTES);
+  if (call.waits) {
+    return askedCallState(call, records);
+  }
+  return call.agent === "codex" ? codexCallState(call, records) : claudeCallState(call, records);
+}
+
+// A question asked by message: answered by the first user message after its
+// call, and by nothing else.
+function askedCallState(call, records) {
+  const at = records.findIndex((record) => record?.type === "response_item" && record.payload?.type === "function_call" && record.payload.call_id === call.id);
+  if (at < 0) {
+    return "unknown";
+  }
+  return records.slice(at + 1).some(codexUserMessage) ? "answered" : "open";
+}
+
+function codexCallState(call, records) {
   let seen = false;
   for (const record of records) {
-    if (call.agent === "codex") {
-      const payload = record?.type === "response_item" ? record.payload ?? {} : {};
-      if (payload.call_id !== call.id) {
-        continue;
-      }
-      if (/_output$/.test(payload.type ?? "")) {
-        return "answered";
-      }
-      seen = true;
+    const payload = record?.type === "response_item" ? record.payload ?? {} : {};
+    if (payload.call_id !== call.id) {
       continue;
     }
-    const blocks = Array.isArray(record?.message?.content) ? record.message.content : [];
-    for (const block of blocks) {
-      if (block?.type === "tool_use" && block.id === call.id) {
-        seen = true;
-      } else if (block?.type === "tool_result" && block.tool_use_id === call.id) {
-        return "answered";
-      }
+    if (/_output$/.test(payload.type ?? "")) {
+      return "answered";
     }
+    seen = true;
   }
   return seen ? "open" : "unknown";
+}
+
+function contentBlocks(record) {
+  const content = record?.message?.content;
+  return Array.isArray(content) ? content : [];
+}
+
+function claudeCallState(call, records) {
+  const blocks = records.flatMap(contentBlocks);
+  if (blocks.some((block) => block?.type === "tool_result" && block.tool_use_id === call.id)) {
+    return "answered";
+  }
+  return blocks.some((block) => block?.type === "tool_use" && block.id === call.id) ? "open" : "unknown";
 }

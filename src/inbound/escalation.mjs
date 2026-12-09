@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import {
+  askedPing,
+  askedQuestion,
   blockedSnippet,
   callState,
   currentPaneStatus,
@@ -27,6 +29,7 @@ import {
   writeFileAtomic,
 } from "../lib/index.mjs";
 import { deliverReply, herdrErrorText, herdrFailed, rememberOutbound } from "./reply.mjs";
+import { panelChain, panelTyped, printPanelStep } from "./panel-answer.mjs";
 import { describeError } from "./poller.mjs";
 
 // An orchestrator's or a worker's dialog is approved by the layer above it, so
@@ -61,8 +64,10 @@ function writeEscalations(store) {
 // Whether two sightings are the same dialog: by the tool call when both have
 // one (a form excepted, since one call asks all its questions), else by the
 // screen's fingerprint, which moves when the pane is redrawn at another width.
+// A question asked by message has only its call to go by.
 function sameCall(a, b) {
-  return Boolean(a?.id && b?.id && !a.asks && !b.asks);
+  const tells = (call) => Boolean(call?.id) && (!call.asks || Boolean(call.waits));
+  return tells(a) && tells(b);
 }
 
 // The hook's side. The same dialog seen again (Herdr fires `blocked` more than
@@ -178,7 +183,7 @@ function dialogBody(record, screen, run) {
 }
 
 // Default edges, for the poller. Tests pass their own.
-function defaultPing({ record, text, options, fingerprint, call, channels }) {
+function defaultPing({ record, text, options, fingerprint, call, asked, channels }) {
   return pingChannels(channels, text, {
     status: "blocked",
     options,
@@ -196,71 +201,238 @@ function defaultPing({ record, text, options, fingerprint, call, channels }) {
         channel,
         text,
         call,
+        asked,
       }),
   });
 }
 
-// No phone paired: the desktop panel is the one way left to reach the user.
-// It is not waited on by the pass, since it stays up for its whole timeout.
-// It closes when no dialog is left on screen (twice in a row), not when the
-// dialog is merely redrawn; a click that did not land (the dialog changed
-// under it) reopens it on the dialog that is up now.
-function defaultPanel({ record, text, options, fingerprint, call, run, readScreen }, reopened = 0) {
+// How often the escalation's panel comes back after an answer that did not
+// land (the dialog changed under the click, or takes no typed words).
+const PANEL_REOPENS = 5;
+
+// What the escalation's panel shows, from the escalation's text: its heading
+// and the line that says who normally approves stay for as long as the panel
+// is up, the body and the choices are the dialog's.
+function panelView({ text, options, fingerprint, call, asked }) {
+  const lines = text.split("\n");
+  return { title: lines[0], lead: lines[2], body: lines.slice(4).join("\n"), options, fingerprint, call, asked };
+}
+
+// The dialog that is up now, under the same heading: where a click did not
+// land because the dialog had changed under it.
+function viewOfScreen(record, view, screen, run) {
+  return {
+    title: view.title,
+    lead: view.lead,
+    body: blockedSnippet(screen),
+    options: dialogChoices(screen),
+    fingerprint: dialogFingerprint(screen),
+    call: sessionDialog(record.paneId, screen, { run })?.call,
+  };
+}
+
+// The panel closes when no dialog is left on screen (twice in a row), not when
+// the dialog is merely redrawn. A question asked by message (`asked`) draws no
+// dialog and is off the screen once its turn ends: its panel stays until a
+// message has answered the question.
+function panelArgs(record, view, { readScreen, state }) {
   let gone = 0;
-  showPanel({
+  const stillUp = (screen) => (view.asked ? state(view.call) !== "answered" : screenHasLiveDialog(screen));
+  return {
     paneId: record.paneId,
-    title: text.split("\n")[0],
+    title: view.title,
     where: record.where || record.paneId,
-    body: text.split("\n").slice(2).join("\n"),
-    options,
+    body: [view.lead, "", view.note ? `${view.body}\n\n${view.note}` : view.body].join("\n"),
+    options: view.options,
     kind: "blocked",
     focus: panelFocus({ status: "blocked" }),
-    callId: call?.id,
+    callId: view.call?.id,
     until: () => {
       const screen = readScreen(record.paneId);
       if (!String(screen).trim()) {
         return false;
       }
-      gone = screenHasLiveDialog(screen) ? 0 : gone + 1;
+      gone = stillUp(screen) ? 0 : gone + 1;
       return gone >= 2 ? "moved-on" : false;
     },
-  })
-    .then((result) => {
-      const typed = result.kind === "button" ? (options[result.index]?.send ?? String(result.index + 1)) : result.text;
-      if (result.kind !== "button" && result.kind !== "text") {
-        console.log(`escalation panel closed · ${label(record)} · ${result.reason || result.kind}`);
-        return;
+  };
+}
+
+// No phone paired: the desktop panel is the one way left to reach the user.
+// It stays up for its whole timeout, and an answer is followed by whatever
+// comes next (panelChain, inbound/panel-answer.mjs): a click that did not land
+// reopens it on the dialog that is up now, words the dialog cannot take reopen
+// it as it was with the reason under it, and a call that asks several
+// questions by message shows them one after another. Every edge is a
+// parameter, so the whole chain runs in a test with no panel and no pane.
+export async function escalationPanel(
+  { record, text, options, fingerprint, call, asked, run, readScreen },
+  { show = showPanel, deliver = deliverReply, state = callState, log = console.log, error = console.error } = {},
+) {
+  const where = label(record);
+  return panelChain(panelView({ text, options, fingerprint, call, asked }), {
+    name: "escalation panel",
+    where,
+    reopens: PANEL_REOPENS,
+    show: async (view) => {
+      const result = await show(panelArgs(record, view, { readScreen, state }));
+      if (result.kind === "button" || result.kind === "text") {
+        return { outcome: "answered", typed: panelTyped(view.options, result) };
       }
-      const delivered = deliverReply(record.paneId, typed, "blocked", { fingerprint, call, run });
-      if (delivered?.stale) {
-        if (delivered.reason === "changed" && reopened < 5) {
-          const screen = delivered.screen;
-          console.log(`escalation panel not sent · ${label(record)} · the dialog changed, showing the one up now`);
-          const body = text.split("\n").slice(0, 3).concat("", blockedSnippet(screen)).join("\n");
-          defaultPanel(
-            {
-              record,
-              text: body,
-              options: dialogChoices(screen),
-              fingerprint: dialogFingerprint(screen),
-              call: sessionDialog(record.paneId, screen, { run })?.call,
-              run,
-              readScreen,
-            },
-            reopened + 1,
-          );
-        } else {
-          console.log(`escalation panel not sent · ${label(record)} · the dialog was already answered`);
-        }
-        return;
-      }
-      console.log(
-        herdrFailed(delivered)
-          ? `escalation panel delivery failed · ${label(record)}: ${herdrErrorText(delivered)}`
-          : `escalation panel sent · ${label(record)}`,
-      );
-    })
-    .catch((error) => console.error(`escalation panel failed · ${label(record)}: ${describeError(error)}`));
+      log(`escalation panel closed · ${where} · ${result.reason || result.kind}`);
+      return { outcome: "closed" };
+    },
+    deliver: (typed, view) => deliver(record.paneId, typed, "blocked", { fingerprint: view.fingerprint, call: view.call, asked: view.asked, run }),
+    viewOf: (screen, view) => viewOfScreen(record, view, screen, run),
+    onStep: (step) => printPanelStep(step, { log, error }),
+  });
+}
+
+// The poller's edge: not waited on by the pass.
+function defaultPanel(shown) {
+  escalationPanel(shown).catch((error) => console.error(`escalation panel failed · ${label(shown.record)}: ${describeError(error)}`));
+}
+
+// A question asked by message draws no dialog, and herdr stops calling the
+// pane blocked when its turn ends, with the question still unanswered. So with
+// no dialog on screen the session is the witness: `question` is the one still
+// waiting, and there is none once a message has followed it. `byMessage` says
+// whether the session was asked at all: it is not while a dialog is up, which
+// is then what the pass looks at.
+function questionByMessage(paneId, record, seen, asked) {
+  const byMessage = Boolean(record.call?.waits) && (seen.kind === "gone" || (seen.kind === "live" && seen.fingerprint === undefined));
+  return { byMessage, question: byMessage ? asked(paneId) : undefined };
+}
+
+// Why a record is done with, when it is.
+function clearedBecause(seen, { byMessage, question }) {
+  if (seen.kind === "closed") {
+    return "pane closed";
+  }
+  if (byMessage) {
+    return question ? undefined : "question answered";
+  }
+  return seen.kind === "gone" ? "dialog gone" : undefined;
+}
+
+// The same dialog, by its call when there is one: a call still waiting for its
+// result has not been answered, however its dialog is redrawn (an
+// orchestrator's screen is redrawn at another width as easily as anyone's, and
+// its clock kept starting over, so it could never come due). A question asked
+// by message is the same one while the session's open question is its call.
+function sameDialog(paneId, record, seen, question, { state, screenCall }) {
+  if (question) {
+    return question.call.id === record.call.id;
+  }
+  const callNow = record.call?.id && !record.call.asks ? state(record.call) : undefined;
+  if (callNow === "open") {
+    const onScreen = screenCall(paneId, seen.screen);
+    return !onScreen?.id || onScreen.id === record.call.id;
+  }
+  return callNow === "answered" ? false : seen.fingerprint === record.fingerprint;
+}
+
+// How long this record waits before it is the user's. An orchestrator's wait
+// depends on what the main session runs, which is asked once per pass.
+function thresholdSecFor(record, pass) {
+  if (record.role === "supervisor" && pass.mainKind === undefined) {
+    pass.mainKind = lookupAgentByName(pass.settings.mainAgentName, pass.run).kind ?? null;
+  }
+  return escalateAfterSec({ role: record.role, mainKind: pass.mainKind ?? undefined, settings: pass.settings });
+}
+
+// What goes out for a dialog that is due: the text, the buttons, and what a
+// reply is checked against. The card carries the dialog as it is drawn now and
+// the call it is about. A question asked by message has its body and choices
+// from the session, and `asked` tells a reply which of the call's questions it
+// answers.
+function dueView(record, seen, question, elapsedMs, body) {
+  const questions = question?.questions.map(({ title, options }) => ({ title, options }));
+  const view = questions ? askedPing(questions, 0) : undefined;
+  return {
+    text: escalationText({
+      role: record.role,
+      name: record.name,
+      elapsedMs,
+      where: record.where || record.paneId,
+      body: view ? view.body : body(record, seen.screen),
+    }),
+    options: view ? view.options : dialogChoices(seen.screen, { hookAuthoritative: !record.fingerprint }),
+    fingerprint: seen.fingerprint ?? record.fingerprint,
+    call: record.call,
+    asked: questions ? { item: 0, answers: [], questions } : undefined,
+  };
+}
+
+// To the phone, else to the panel, else nowhere, and the log says which.
+async function sendDue(record, due, elapsedMs, { channels, panelReady, ping, panel, run, readScreen, log }) {
+  if (channels.length) {
+    log(`escalated · ${label(record)} · after ${stuckFor(elapsedMs)}`);
+    await ping({ record, ...due, channels, run, readScreen });
+    return "pinged";
+  }
+  if (panelReady) {
+    log(`escalated · ${label(record)} · after ${stuckFor(elapsedMs)} · desktop panel, no phone channel paired`);
+    panel({ record, ...due, run, readScreen });
+    return "panel";
+  }
+  log(`not sent · ${label(record)} · escalation due, but no paired phone channel and no panel`);
+  return "unsent";
+}
+
+// Another dialog than the one that was armed is waiting now: the record is
+// about that one from here on, and its clock starts over.
+function countAfresh(paneId, record, seen, question, { now, screenCall, log }) {
+  const call = question?.call ?? screenCall(paneId, seen.screen);
+  settle(paneId, record, (current) => ({
+    ...current,
+    fingerprint: seen.fingerprint,
+    call,
+    startedAt: now,
+    escalatedAt: undefined,
+    heldAt: undefined,
+  }));
+  log(`escalation reset · ${label(record)} · a different dialog is up, counting from now`);
+}
+
+// One armed dialog. Returns what became of it.
+async function checkOne(paneId, record, pass) {
+  const { now, log } = pass;
+  const seen = await observe(record, pass);
+  if (seen.kind === "unreadable") {
+    return "unreadable";
+  }
+  const waiting = questionByMessage(paneId, record, seen, pass.asked);
+  const cleared = clearedBecause(seen, waiting);
+  if (cleared) {
+    settle(paneId, record, () => undefined);
+    log(`escalation cleared · ${label(record)} · ${cleared}`);
+    return "cleared";
+  }
+  const { question } = waiting;
+  if (!sameDialog(paneId, record, seen, question, pass)) {
+    countAfresh(paneId, record, seen, question, pass);
+    return "reset";
+  }
+  if (record.escalatedAt) {
+    return "already";
+  }
+  const elapsedMs = now - Number(record.startedAt);
+  if (elapsedMs < thresholdSecFor(record, pass) * 1000) {
+    return "waiting";
+  }
+  if (!pass.enabled) {
+    if (!record.heldAt) {
+      settle(paneId, record, (current) => ({ ...current, heldAt: now }));
+      log(`escalation held · ${label(record)} · oncall is off`);
+    }
+    return "held";
+  }
+  const due = dueView(record, seen, question, elapsedMs, pass.body);
+  // Marked before the send, so a slow or failed ping is still only tried once
+  // per dialog: a second identical escalation is worse than none.
+  settle(paneId, record, (current) => ({ ...current, escalatedAt: now }));
+  return sendDue(record, due, elapsedMs, pass);
 }
 
 // One pass over every armed dialog. Every edge is a parameter so the whole
@@ -279,98 +451,15 @@ export async function checkEscalations({
   body = (record, screen) => dialogBody(record, screen, run),
   state = callState,
   screenCall = (paneId, screen) => sessionDialog(paneId, screen, { run })?.call,
+  asked = (paneId) => askedQuestion(paneId, { run }),
   wait = sleep,
   recheckMs = 1000,
   log = console.log,
 } = {}) {
+  const pass = { now, run, readScreen, settings, enabled, channels, panelReady, mainKind, ping, panel, body, state, screenCall, asked, wait, recheckMs, log };
   const outcomes = [];
-  let kindOfMain = mainKind;
   for (const [paneId, record] of Object.entries(readEscalations())) {
-    const seen = await observe(record, { run, readScreen, wait, recheckMs });
-    if (seen.kind === "unreadable") {
-      outcomes.push({ paneId, outcome: "unreadable" });
-      continue;
-    }
-    if (seen.kind === "closed" || seen.kind === "gone") {
-      settle(paneId, record, () => undefined);
-      log(`escalation cleared · ${label(record)} · ${seen.kind === "closed" ? "pane closed" : "dialog gone"}`);
-      outcomes.push({ paneId, outcome: "cleared" });
-      continue;
-    }
-    // The same dialog, by its call when there is one: a call still waiting for
-    // its result has not been answered, however its dialog is redrawn (an
-    // orchestrator's screen is redrawn at another width as easily as anyone's,
-    // and its clock kept starting over, so it could never come due).
-    let same = seen.fingerprint === record.fingerprint;
-    if (record.call?.id && !record.call.asks) {
-      const callNow = state(record.call);
-      if (callNow === "open") {
-        const onScreen = screenCall(paneId, seen.screen);
-        same = !onScreen?.id || onScreen.id === record.call.id;
-      } else if (callNow === "answered") {
-        same = false;
-      }
-    }
-    if (!same) {
-      const call = screenCall(paneId, seen.screen);
-      settle(paneId, record, (current) => ({
-        ...current,
-        fingerprint: seen.fingerprint,
-        call,
-        startedAt: now,
-        escalatedAt: undefined,
-        heldAt: undefined,
-      }));
-      log(`escalation reset · ${label(record)} · a different dialog is up, counting from now`);
-      outcomes.push({ paneId, outcome: "reset" });
-      continue;
-    }
-    if (record.escalatedAt) {
-      outcomes.push({ paneId, outcome: "already" });
-      continue;
-    }
-    if (record.role === "supervisor" && kindOfMain === undefined) {
-      kindOfMain = lookupAgentByName(settings.mainAgentName, run).kind ?? null;
-    }
-    const thresholdSec = escalateAfterSec({ role: record.role, mainKind: kindOfMain ?? undefined, settings });
-    const elapsedMs = now - Number(record.startedAt);
-    if (elapsedMs < thresholdSec * 1000) {
-      outcomes.push({ paneId, outcome: "waiting" });
-      continue;
-    }
-    if (!enabled) {
-      if (!record.heldAt) {
-        settle(paneId, record, (current) => ({ ...current, heldAt: now }));
-        log(`escalation held · ${label(record)} · oncall is off`);
-      }
-      outcomes.push({ paneId, outcome: "held" });
-      continue;
-    }
-    const text = escalationText({
-      role: record.role,
-      name: record.name,
-      elapsedMs,
-      where: record.where || record.paneId,
-      body: body(record, seen.screen),
-    });
-    const options = dialogChoices(seen.screen, { hookAuthoritative: !record.fingerprint });
-    // Marked before the send, so a slow or failed ping is still only tried once
-    // per dialog: a second identical escalation is worse than none.
-    settle(paneId, record, (current) => ({ ...current, escalatedAt: now }));
-    // The card carries the dialog as it is drawn now, and the call it is about.
-    const fingerprint = seen.fingerprint ?? record.fingerprint;
-    if (channels.length) {
-      log(`escalated · ${label(record)} · after ${stuckFor(elapsedMs)}`);
-      await ping({ record, text, options, fingerprint, call: record.call, channels, run, readScreen });
-      outcomes.push({ paneId, outcome: "pinged" });
-    } else if (panelReady) {
-      log(`escalated · ${label(record)} · after ${stuckFor(elapsedMs)} · desktop panel, no phone channel paired`);
-      panel({ record, text, options, fingerprint, call: record.call, run, readScreen });
-      outcomes.push({ paneId, outcome: "panel" });
-    } else {
-      log(`not sent · ${label(record)} · escalation due, but no paired phone channel and no panel`);
-      outcomes.push({ paneId, outcome: "unsent" });
-    }
+    outcomes.push({ paneId, outcome: await checkOne(paneId, record, pass) });
   }
   return outcomes;
 }

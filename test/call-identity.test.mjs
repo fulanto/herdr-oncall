@@ -100,7 +100,7 @@ test("no call to go by, or a form: the fingerprint decides, as before", () => {
   assert.equal(judge(WIDE, { call: form }), undefined);
 });
 
-test("a tap on a redrawn dialog of the same open call presses the key", () => {
+test("a tap on a redrawn dialog of the same open call presses the key", async () => {
   const calls = [];
   const run = (args) => {
     calls.push(args.join(" "));
@@ -112,7 +112,7 @@ test("a tap on a redrawn dialog of the same open call presses the key", () => {
     }
     return { status: 0, stdout: "" };
   };
-  const result = deliverReply("w1Z:p1", "1", "blocked", {
+  const result = await deliverReply("w1Z:p1", "1", "blocked", {
     fingerprint: dialogFingerprint(WIDE),
     call: CALL,
     run,
@@ -315,6 +315,28 @@ test(
     // for the same call pings again: the user is never left without one.
     markOutbound("om_1", { spent: "stale" });
     assert.equal(alreadyShown("w1Z:p1", CALL, open), undefined);
+  }),
+);
+
+test(
+  "a question asked by message is not pinged twice either, and its next question's ping counts as its card",
+  withDir(async () => {
+    // herdr calls the pane blocked for as long as the question waits, and can
+    // say so again. Unlike a form drawn on screen, each question of the call
+    // has a ping of its own.
+    const asked = { agent: "codex", file: "/nowhere.jsonl", id: "call_q1", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" };
+    const open = { state: () => "open", openPanel: () => undefined };
+    const record = { paneId: "w1Z:p1", status: "blocked", where: "projects · pane 1", options: [], channel: "feishu", call: asked };
+    assert.equal(alreadyShown("w1Z:p1", asked, open), undefined);
+    rememberOutbound({ ...record, messageId: "om_q1" });
+    assert.equal(alreadyShown("w1Z:p1", asked, open), "card");
+    // Its first question answered from the card, the second one's card out.
+    markOutbound("om_q1", { spent: "sent" });
+    assert.equal(alreadyShown("w1Z:p1", asked, open), undefined);
+    rememberOutbound({ ...record, messageId: "om_q2" });
+    assert.equal(alreadyShown("w1Z:p1", asked, open), "card");
+    // A message followed the question: the next blocked is about something else.
+    assert.equal(alreadyShown("w1Z:p1", asked, { ...open, state: () => "answered" }), undefined);
   }),
 );
 

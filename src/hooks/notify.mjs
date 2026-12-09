@@ -3,10 +3,13 @@ import {
   agentDetectionSkipped,
   apiErrorLine,
   apiErrorMessage,
+  askedPing,
+  askedQuestion,
   blockedDelayMs,
   blockedDelayStillMine,
   blockedSnippet,
   blockedWaitVerdict,
+  callState,
   channelList,
   consecutiveGate,
   currentPaneStatus,
@@ -57,7 +60,8 @@ import {
   stuckFor,
   userAtPane,
 } from "../lib/index.mjs";
-import { alreadyShown, deliverReply, herdrErrorText, herdrFailed, rememberOutbound } from "../inbound/reply.mjs";
+import { alreadyShown, deliverReply, rememberOutbound } from "../inbound/reply.mjs";
+import { panelChain, panelTyped, printPanelStep } from "../inbound/panel-answer.mjs";
 import { describeError, ensurePoller } from "../inbound/poller.mjs";
 import { armEscalation } from "../inbound/escalation.mjs";
 import { mainDonePings, pendingAnswers, sendMainPings } from "../inbound/main-inbox.mjs";
@@ -115,9 +119,19 @@ if (!channels.length && !usePanel) {
 // open menu on screen is a block, and the rest of this hook handles it as one.
 // It is settled before the NOTIFY_ON filter, so a setup that only asks for
 // questions still gets this one.
-const promoted =
-  (reported === "done" || reported === "finish") &&
-  screenHasOpenMenu(await readScreenSettled(() => readPaneScreen(paneId), { sleep }));
+const turnEnded = reported === "done" || reported === "finish";
+const menuUp = turnEnded && screenHasOpenMenu(await readScreenSettled(() => readPaneScreen(paneId), { sleep }));
+// So is a `done` whose turn left a question asked by message unanswered
+// (askedQuestion). A Codex main session that keeps its watching in the
+// background asks and ends the turn at once: herdr may never get to say
+// blocked, the question is off the screen a second later, and the answer is
+// still wanted. This one really is a done as well, so the turn's own report
+// goes out first, by the rules of any done (reportTurn), and then the question
+// is handled as a block: panel, wait, card, and one card per call however many
+// events name it (alreadyShown). A setup that does not ask for questions gets
+// the done as it always did.
+const askedAtEnd = turnEnded && !menuUp && eventGate("blocked").go ? askedQuestion(paneId) : undefined;
+const promoted = menuUp || Boolean(askedAtEnd);
 const status = promoted ? "blocked" : reported;
 
 const gate = eventGate(status);
@@ -135,8 +149,11 @@ if (worktree) {
 const where = formatWhere(context, event);
 const title = statusTitle(context, event, status);
 const isDone = status === "done" || status === "finish";
-if (promoted) {
+if (menuUp) {
   console.log(`menu on screen · ${where} · herdr said ${reported}`);
+}
+if (askedAtEnd) {
+  console.log(`question unanswered · ${where} · herdr said ${reported}, and the turn asked one by message`);
 }
 
 // A form has a handful of tabs. The cap is only a backstop against a dialog
@@ -177,8 +194,19 @@ function readScreen() {
 // The exception is an agent whose lifecycle a hook owns (Herdr 0.9.0: Pi, OMP,
 // Kimi Code, OpenCode, Kilo, MastraCode): there is no menu to find, so the
 // integration's own `blocked` is the only witness there is.
+//
+// The other one is a question Codex asked by message (request_user_input_async,
+// see askedQuestion): it draws no dialog, only two lines above the prompt box
+// while its turn goes on and nothing once it has ended. Every such event used
+// to end here as "blocked but no dialog on screen", so the user was never told
+// the main session had asked something. The session says what is asked, and
+// that it is still waiting: herdr's status has no say in it, since the turn
+// ending takes the status to done and leaves the question unanswered.
 let hookAuthoritative = false;
 let detectionSkippedCache;
+// The question asked by message this pane waits on ({ call, questions }),
+// while that is what the latest blockedIsReal found.
+let askedNow;
 
 // One `agent get` per hook process: the panel polls this every 2s.
 function detectionSkipped() {
@@ -195,20 +223,42 @@ function blockedIsReal(screen) {
     // empty panel is exactly the bug this gate exists to prevent.
     return Boolean(decideBlockedReal({ screenReadable: false }));
   }
-  const screenLive = screenHasLiveDialog(screen);
-  const skipped = screenLive ? undefined : detectionSkipped();
+  const live = screenHasLiveDialog(screen);
+  const skipped = live ? undefined : detectionSkipped();
+  const asked = questionBehind(screen, live, skipped);
   const verdict = decideBlockedReal({
-    screenLive,
+    screenLive: live && !asked,
     detectionSkipped: skipped,
     stillBlocked: skipped === true ? stillBlocked(paneId) : false,
+    asked: Boolean(asked),
   });
+  keepVerdict(verdict, asked);
+  return Boolean(verdict);
+}
+
+// The session's question asked by message, when the screen does not settle
+// what the pane waits on. A dialog that is up for certain needs no session: a
+// menu with its cursor on a choice, or one herdr calls blocked right now.
+// Anything less can be the end of a turn that reads like a dialog (a closing
+// message that repeats the question and its numbered choices, with only the
+// prompt box under it), and then the session's question, when it has one, is
+// what waits.
+function questionBehind(screen, live, skipped) {
+  const certain = live && (screenHasOpenMenu(screen) || stillBlocked(paneId));
+  return certain || skipped === true ? undefined : askedQuestion(paneId);
+}
+
+// Tracks the latest verdict, and says so the first time: if a menu does appear
+// later, the ping gets its buttons and its fingerprint back.
+function keepVerdict(verdict, asked) {
   if (verdict === "hook-authoritative" && !hookAuthoritative) {
     console.log(`hook-authoritative · ${where}`);
   }
-  // Tracks the latest verdict: if a menu does appear later, the ping gets its
-  // buttons and its fingerprint back.
+  if (verdict === "asked" && askedNow?.call.id !== asked.call.id) {
+    console.log(`asked by message · ${where} · ${asked.questions.length} question${asked.questions.length > 1 ? "s" : ""}, from the session`);
+  }
   hookAuthoritative = verdict === "hook-authoritative";
-  return Boolean(verdict);
+  askedNow = verdict === "asked" ? asked : undefined;
 }
 
 // A skip that explains itself: the log line carries the bottom of the screen,
@@ -267,28 +317,39 @@ function dialogCall(screen) {
   return hookAuthoritative ? undefined : blockedDialog(screen).call;
 }
 
-// Returns "sent", or "stale" with what the screen shows now in `lastStale`.
-// A click that did not land must not make the panel disappear with nothing
-// left to answer: the caller shows the dialog that is up instead.
-let lastStale;
-function deliverFromPanel(text, fingerprint, call) {
-  const result = deliverReply(paneId, text, status, { fingerprint, call });
-  if (result?.stale) {
-    lastStale = result;
-    console.log(`panel not sent · ${where} · ${result.reason === "changed" ? "the dialog changed" : "the dialog was already answered"}`);
-    return "stale";
+// What the pane is waiting on, as a ping and a panel show it: the body, the
+// buttons, and what a reply is checked against. For the dialog on screen that
+// is the screen's own choices and fingerprint and the call it is about. A
+// question asked by message has neither a dialog nor a fingerprint: its body
+// and choices are the session's, and `asked` is what a reply to it needs
+// (which question of the call, the answers before it, the questions).
+function blockedView(screen) {
+  if (askedNow) {
+    const questions = askedNow.questions.map(({ title, options }) => ({ title, options }));
+    // Answers the panel already took for this call are kept: a ping that
+    // follows the panel asks the question it had got to, not the first again.
+    const at = lastMore?.callId === askedNow.call.id ? lastMore : { item: 0, answers: [] };
+    return { screen, ...askedPing(questions, at.item), fingerprint: undefined, call: askedNow.call, asked: { item: at.item, answers: at.answers, questions } };
   }
-  if (herdrFailed(result)) {
-    console.error(`panel delivery failed · ${where}: ${herdrErrorText(result)}`);
-    return "sent";
-  }
-  console.log(`panel sent · ${where}`);
-  return "sent";
+  return {
+    screen,
+    body: blockedBody(screen),
+    options: dialogChoices(screen, { hookAuthoritative }),
+    fingerprint: hookAuthoritative ? undefined : dialogFingerprint(screen),
+    call: dialogCall(screen),
+  };
 }
+
+// The answers the panel has taken so far for a call that asks several
+// questions by message ({ item, answers, questions, callId }), kept so that a
+// ping which follows the panel asks the question it had got to.
+let lastMore;
 
 // The pane moved on without us: the dialog is gone from the screen (answered
 // in Herdr) or, for done, the agent was given new work. A hook-authoritative
-// block has no dialog to watch, so its witness is the status instead.
+// block has no dialog to watch, so its witness is the status instead. A
+// question asked by message has its session: it is gone when a message has
+// answered it, and not when its turn ends.
 const dialogGone = consecutiveGate(2);
 
 function paneMovedOn() {
@@ -296,6 +357,9 @@ function paneMovedOn() {
     if (hookAuthoritative) {
       const live = currentPaneStatus(paneId);
       return Boolean(live) && live !== "blocked";
+    }
+    if (askedNow) {
+      return dialogGone.observe(callState(askedNow.call) === "answered");
     }
     const screen = readScreen();
     if (!String(screen).trim()) {
@@ -323,14 +387,16 @@ function panelShouldClose() {
   return false;
 }
 
-// Returns "handled" | "stale" | "resolved" | "at-pane" | "superseded" |
-// "yielded" | "unavailable" | "timeout" | "dismiss" | "skipped". No panel takes
-// the keyboard as it opens; panelFocus says whether it can be clicked into.
-async function runPanel({ options, body, timeoutMs, fingerprint, call }) {
+// Shows the panel once. Returns "answered" with what the user pressed or typed
+// in `typed`, or how the panel ended without an answer: "resolved" | "at-pane"
+// | "superseded" | "yielded" | "unavailable" | "timeout" | "dismiss" |
+// "skipped". No panel takes the keyboard as it opens; panelFocus says whether
+// it can be clicked into.
+async function runPanel({ options, body, timeoutMs, call }) {
   stillOwnerOrExit();
   if (userAtPane(paneId)) {
     console.log(`panel skipped · ${where} · pane is on screen`);
-    return "skipped";
+    return { outcome: "skipped" };
   }
   console.log(`panel · ${title} · ${where}`);
   const result = await showPanel({
@@ -347,45 +413,57 @@ async function runPanel({ options, body, timeoutMs, fingerprint, call }) {
   });
   if (result.kind === "yielded") {
     console.log(`panel yielded · ${where} · a question is already on screen`);
-    return "yielded";
+    return { outcome: "yielded" };
   }
-  if (result.kind === "button") {
-    const option = options[result.index];
-    return deliverFromPanel(option?.send ?? String(result.index + 1), fingerprint, call) === "stale" ? "stale" : "handled";
-  }
-  if (result.kind === "text") {
-    return deliverFromPanel(result.text, fingerprint, call) === "stale" ? "stale" : "handled";
+  if (result.kind === "button" || result.kind === "text") {
+    return { outcome: "answered", typed: panelTyped(options, result) };
   }
   if (result.kind === "resolved") {
     console.log(`panel closed · ${where} · ${result.reason}`);
-    return result.reason === "at-pane" ? "at-pane" : "resolved";
+    return { outcome: result.reason === "at-pane" ? "at-pane" : "resolved" };
   }
-  return result.kind;
+  return { outcome: result.kind };
 }
 
-async function pingRemote(screen, doneBody, { replyTo } = {}) {
+// What a ping for `as` says, its buttons, and what a reply to it is checked
+// against (`view`, for a blocked one). A hook-authoritative block has no menu
+// on screen: nothing to put on buttons and nothing to fingerprint, so the
+// reply comes back as free text. With drover, the main session's own dialog
+// reads "主会话在等你确认" and carries no location line (`mainLayout`); every
+// other pane's ping is as it always was.
+function remoteMessage(screen, doneBody, as) {
+  const view = as === "blocked" ? blockedView(screen) : undefined;
+  const snippet = view ? view.body : turnSnippet(screen, doneBody, as);
+  const mainLayout = role === "main" && as === "blocked";
+  return {
+    view,
+    options: view?.options ?? [],
+    mainLayout,
+    text: mainLayout ? mainBlockedText(snippet) : formatMessage(context, event, as, snippet),
+  };
+}
+
+// What a finished turn's ping carries: its answer, from the session when the
+// caller has it, else read off the screen.
+function turnSnippet(screen, doneBody, as) {
+  return as === "done" || as === "finish" ? (doneBody ?? doneSnippet(screen)) : "";
+}
+
+// `as` is the status the ping is for when that is not what the event is being
+// handled as: the report of a turn that also left a question (reportTurn).
+async function pingRemote(screen, doneBody, { replyTo, as = status } = {}) {
   stillOwnerOrExit();
   if (!channels.length) {
     console.log(`not sent · ${where} · no paired phone channel in CHANNEL=${channelList().join(",")}`);
     return;
   }
-  if (shouldDebounce(paneId, status)) {
-    console.log(`debounced · ${where} · ${status} was pinged for this pane under DEBOUNCE_MS ago`);
+  if (shouldDebounce(paneId, as)) {
+    console.log(`debounced · ${where} · ${as} was pinged for this pane under DEBOUNCE_MS ago`);
     return;
   }
-  const snippet = status === "blocked" ? blockedBody(screen) : isDone ? (doneBody ?? doneSnippet(screen)) : "";
-  // A hook-authoritative block has no menu on screen: nothing to put on buttons
-  // and nothing to fingerprint, so the reply comes back as free text.
-  const dialogBacked = status === "blocked" && !hookAuthoritative;
-  const options = dialogChoices(screen, { hookAuthoritative: !dialogBacked });
-  const fingerprint = dialogBacked ? dialogFingerprint(screen) : undefined;
-  const call = dialogBacked ? dialogCall(screen) : undefined;
-  // With drover, the main session's own dialog reads "主会话在等你确认" and
-  // carries no location line; every other pane's ping is as it always was.
-  const mainLayout = role === "main" && status === "blocked";
-  const text = mainLayout ? mainBlockedText(snippet) : formatMessage(context, event, status, snippet);
+  const { view, options, mainLayout, text } = remoteMessage(screen, doneBody, as);
   await pingChannels(channels, text, {
-    status,
+    status: as,
     options,
     where,
     describe: describeError,
@@ -394,15 +472,16 @@ async function pingRemote(screen, doneBody, { replyTo } = {}) {
       rememberOutbound({
         messageId,
         paneId,
-        status,
+        status: as,
         where,
-        title: mainLayout ? MAIN_BLOCKED_TITLE : title,
-        fingerprint,
+        title: mainLayout ? MAIN_BLOCKED_TITLE : statusTitle(context, event, as),
+        fingerprint: view?.fingerprint,
         options,
         channel,
         text,
         layout: mainLayout ? "main" : undefined,
-        call,
+        call: view?.call,
+        asked: view?.asked,
       }),
   });
 }
@@ -446,14 +525,15 @@ if (role === "supervisor" || role === "worker") {
     const mainKind = role === "supervisor" ? lookupAgentByName(settings.mainAgentName).kind : undefined;
     const thresholdSec = escalateAfterSec({ role, mainKind, settings });
     stillOwnerOrExit();
+    const waitingOn = blockedView(screen);
     const { kept, record } = armEscalation({
       paneId,
       role,
       name: agent.name,
       kind: agent.kind,
       where,
-      fingerprint: hookAuthoritative ? undefined : dialogFingerprint(screen),
-      call: dialogCall(screen),
+      fingerprint: waitingOn.fingerprint,
+      call: waitingOn.call,
       thresholdSec,
     });
     console.log(
@@ -471,6 +551,13 @@ if (role === "supervisor" || role === "worker") {
 const waitingChat = role === "main" ? pendingAnswers(paneId).at(-1) : undefined;
 const replyToChat = waitingChat ? (channel) => (channel === waitingChat.channel ? waitingChat.messageId : undefined) : undefined;
 
+// The turn ended and left a question asked by message: what the turn itself
+// has to report goes out as for any done, when done is asked for at all. No
+// done panel, though: the question's panel is what comes up.
+if (askedAtEnd && eventGate(reported).go) {
+  await reportTurn(reported);
+}
+
 if (status === "blocked") {
   // Herdr can fire while the pane is still redrawing, so settle the read first.
   const screen = await readScreenSettled(readScreen, { sleep });
@@ -482,9 +569,8 @@ if (status === "blocked") {
   const delayMs = blockedDelayMs();
   // The panel gets the same gate as the chat ping: no menu on screen means
   // no buttons anywhere, only free text.
-  const panelOptions = dialogChoices(screen, { hookAuthoritative });
-  const fingerprint = hookAuthoritative ? undefined : dialogFingerprint(screen);
-  const call = dialogCall(screen);
+  const first = blockedView(screen);
+  const { call } = first;
   // Herdr can report `blocked` again for a dialog that never went away (seen:
   // the main session's one WebFetch call, 35 s apart, two cards). The call is
   // what says it is the same dialog. A card for it that can still be pressed,
@@ -507,7 +593,6 @@ if (status === "blocked") {
   }
   // The phone has a card for this dialog either way: no ping after the wait.
   const phoneHasIt = pingedAtOnce || alreadyPinged;
-  const first = { screen, options: panelOptions, fingerprint, call };
   if (usePanel && delayMs > 0) {
     // The panel replaces the blocked wait: answer on the desktop, or let it
     // time out and fall through to the phone. If the user is (or arrives) at
@@ -556,53 +641,74 @@ if (status === "blocked") {
 // answer. A multi-question form answers one tab at a time and never leaves
 // `blocked`, so Herdr sends no second event: without following it here, the
 // panel would deliver one answer and vanish, leaving the rest of the form to
-// the terminal. Each answer is followed by whatever question replaces it. A
-// click that did not land (the dialog changed under it) shows the dialog that
-// is up now rather than closing on nothing; one that found no dialog left ends
-// it, since the question was answered elsewhere. Returns runPanel's outcome.
-async function followPanel(first, timeoutMs) {
-  let live = first;
-  for (let answered = 0; ; answered++) {
-    const outcome = await runPanel({
-      options: live.options,
-      body: blockedBody(live.screen),
-      timeoutMs,
-      fingerprint: live.fingerprint,
-      call: live.call,
-    });
-    if (outcome === "stale") {
-      if (lastStale?.reason !== "changed" || answered + 1 >= MAX_FORM_ANSWERS) {
-        console.log(`panel closed · ${where} · nothing left to answer`);
-        return "resolved";
-      }
-      const screen = lastStale.screen;
-      console.log(`panel follows on · ${where} · showing the dialog that is up now`);
-      live = { screen, options: dialogChoices(screen), fingerprint: dialogFingerprint(screen), call: dialogCall(screen) };
-      continue;
-    }
-    if (outcome !== "handled" || hookAuthoritative) {
-      return outcome;
-    }
-    if (answered + 1 >= MAX_FORM_ANSWERS) {
-      console.log(`panel stopped following · ${where} · ${MAX_FORM_ANSWERS} answers`);
-      return "handled";
-    }
-    const next = await nextDialog({
-      read: () => readScreen(),
-      status: () => currentPaneStatus(paneId),
-      answered: live.fingerprint,
-    });
-    if (!next) {
-      return "handled";
-    }
-    console.log(`panel follows on · ${where}`);
-    live = {
-      screen: next.screen,
-      options: dialogChoices(next.screen, { hookAuthoritative: false }),
-      fingerprint: next.fingerprint,
-      call: dialogCall(next.screen),
-    };
+// the terminal. Each answer is followed by whatever question replaces it.
+// What an answer that did not simply land leads to is decided in
+// inbound/panel-answer.mjs (panelStep, and panelChain keeps the panel up): a
+// click that did not land shows the dialog that is up now rather than closing
+// on nothing, and one that found no dialog left ends it; words the dialog
+// cannot take bring the same panel back with the reason under the question, so
+// its buttons are still there; a question asked by message with several
+// questions shows them one after another, and types nothing until the last
+// has its answer. Returns "handled", "resolved", "refused" (the last answer
+// was not typed and the panel will not come back again), or how the panel
+// ended without an answer (see runPanel).
+function followPanel(first, timeoutMs) {
+  return panelChain(first, {
+    where,
+    reopens: MAX_FORM_ANSWERS - 1,
+    show: (view) => runPanel({ options: view.options, body: panelBody(view), timeoutMs, call: view.call }),
+    deliver: (typed, view) => deliverReply(paneId, typed, status, { fingerprint: view.fingerprint, call: view.call, asked: view.asked }),
+    viewOf: (screen) => {
+      // Another dialog is up: that is what is waiting now.
+      askedNow = undefined;
+      return blockedView(screen);
+    },
+    onStep: (step, view) => {
+      printPanelStep(step);
+      keepAnswers(step, view);
+    },
+    follow: formNext,
+  });
+}
+
+// The question, and under it why the last answer was not typed, if it was not.
+function panelBody(view) {
+  return view.note ? `${view.body}\n\n${view.note}` : view.body;
+}
+
+// One question of a call that asks several has its answer: kept by its call
+// (see lastMore).
+function keepAnswers(step, view) {
+  if (step.more) {
+    lastMore = { ...step.more, callId: view.call?.id };
   }
+}
+
+// After an answer that went in: the question that replaces it in a form, as
+// the view to show next, or nothing when the panel is done. A block with no
+// dialog to watch has no form to move on, and neither has a question asked by
+// message. (Nothing follows a refused approval either: panelChain does not
+// ask.)
+async function formNext(live, _step, room) {
+  if (hookAuthoritative || live.asked) {
+    return undefined;
+  }
+  if (!room) {
+    console.log(`panel stopped following · ${where} · ${MAX_FORM_ANSWERS} answers`);
+    return undefined;
+  }
+  const next = await nextDialog({
+    read: () => readScreen(),
+    status: () => currentPaneStatus(paneId),
+    answered: live.fingerprint,
+  });
+  if (!next) {
+    return undefined;
+  }
+  console.log(`panel follows on · ${where}`);
+  // nextDialog found a dialog on screen: that is what is waiting now.
+  askedNow = undefined;
+  return { ...blockedView(next.screen), fingerprint: next.fingerprint };
 }
 
 // A done ping carries the agent's last answer, taken from the agent's own
@@ -617,50 +723,60 @@ async function followPanel(first, timeoutMs) {
 // and the mode footer are drawn before the turn above them, so the read comes
 // back non-blank and carries nothing worth sending. What makes a done read
 // usable is having a turn in it, so that is what it waits for.
-let screen = "";
-let doneBody;
-// The main session's turn cut short by an API error (drover's api_error rule):
-// its session holds the previous answer, or nothing, so the ping says what
-// happened and what to answer instead.
-const apiError = role === "main" && isDone ? apiErrorLine(readPaneScreen(paneId)) : undefined;
-if (isDone && notifyPlan({ role, status, apiError: Boolean(apiError) }) === "api-error") {
-  doneBody = apiErrorMessage(apiError);
-  console.log(`done · ${where} · the turn ended on an API error: ${apiError.slice(0, 120)}`);
-} else if (isDone) {
-  doneBody = await sessionAnswer(paneId);
-  let source = "session";
-  if (!doneBody) {
-    source = "screen";
-    // A Codex pane with no session to find: usually Codex was installed after
-    // Oncall, whose own startup and install already cover the rest. Herdr's
-    // server can run for days without a restart, so the integration goes in
-    // now. This session started without it and is read off the screen; the
-    // next one reports its session.
-    if (paneAgentName(paneId) === "codex") {
-      for (const line of integrationLines(ensureIntegrations())) {
-        console.log(line);
+//
+// `as` is the done status the event reported. Returns the answer, which the
+// done panel shows as well.
+async function reportTurn(as) {
+  let screen = "";
+  let doneBody;
+  // The main session's turn cut short by an API error (drover's api_error
+  // rule): its session holds the previous answer, or nothing, so the ping says
+  // what happened and what to answer instead.
+  const apiError = role === "main" ? apiErrorLine(readPaneScreen(paneId)) : undefined;
+  if (notifyPlan({ role, status: as, apiError: Boolean(apiError) }) === "api-error") {
+    doneBody = apiErrorMessage(apiError);
+    console.log(`done · ${where} · the turn ended on an API error: ${apiError.slice(0, 120)}`);
+  } else {
+    doneBody = await sessionAnswer(paneId);
+    let source = "session";
+    if (!doneBody) {
+      source = "screen";
+      // A Codex pane with no session to find: usually Codex was installed after
+      // Oncall, whose own startup and install already cover the rest. Herdr's
+      // server can run for days without a restart, so the integration goes in
+      // now. This session started without it and is read off the screen; the
+      // next one reports its session.
+      if (paneAgentName(paneId) === "codex") {
+        for (const line of integrationLines(ensureIntegrations())) {
+          console.log(line);
+        }
       }
+      screen = await readScreenSettled(() => readPaneScreen(paneId, { recent: true }), { sleep, ready: (text) => Boolean(doneSnippet(text)) });
+      doneBody = doneSnippet(screen);
+      saveScreen("last-done-screen.txt", screen);
     }
-    screen = await readScreenSettled(readScreen, { sleep, ready: (text) => Boolean(doneSnippet(text)) });
-    doneBody = doneSnippet(screen);
-    saveScreen("last-done-screen.txt", screen);
+    console.log(`done · ${where} · answer from ${source}`);
   }
-  console.log(`done · ${where} · answer from ${source}`);
-} else {
-  screen = readScreen();
+  if (role === "main") {
+    await mainDone(doneBody, { as, apiError });
+  } else {
+    await pingRemote(screen, doneBody, { as });
+  }
+  return doneBody;
 }
-if (role === "main" && isDone) {
-  await mainDone(doneBody);
+
+if (isDone) {
+  const doneBody = await reportTurn(status);
+  // A done panel only reports the answer: no field, not on top, and the
+  // keyboard stays where it was (panelFocus). It opens whenever a turn ends,
+  // which is often while the user is typing somewhere else, and one that took
+  // the caret caught the rest of their sentence as a prompt for this pane. A
+  // reply still goes in from the pane itself or from the phone ping.
+  if (usePanel && !shouldDebounce(paneId, "panel:done")) {
+    await runPanel({ options: [], body: doneBody });
+  }
 } else {
-  await pingRemote(screen, doneBody);
-}
-// A done panel only reports the answer: no field, not on top, and the keyboard
-// stays where it was (panelFocus). It opens whenever a turn ends, which is
-// often while the user is typing somewhere else, and one that took the caret
-// caught the rest of their sentence as a prompt for this pane. A reply still
-// goes in from the pane itself or from the phone ping.
-if (usePanel && isDone && !shouldDebounce(paneId, "panel:done")) {
-  await runPanel({ options: [], body: doneBody });
+  await pingRemote(readScreen());
 }
 
 // The main session's done, with drover. First the chat messages still waiting
@@ -670,7 +786,7 @@ if (usePanel && isDone && !shouldDebounce(paneId, "panel:done")) {
 // time with MAIN_DONE_PING=always, only when it is a relay with =relay. The
 // text goes out bare, without the title and location line: it is the main
 // session talking (src/inbound/main-inbox.mjs, mainDonePings / sendMainPings).
-async function mainDone(turnAnswer) {
+async function mainDone(turnAnswer, { as, apiError }) {
   stillOwnerOrExit();
   const pings = await mainDonePings({ paneId, where, turnAnswer, apiErrorText: apiError ? turnAnswer : undefined, settings });
   if (!pings.length) {
@@ -681,9 +797,9 @@ async function mainDone(turnAnswer) {
     console.log(`not sent · ${where} · no paired phone channel in CHANNEL=${channelList().join(",")}`);
     return;
   }
-  if (shouldDebounce(paneId, status)) {
-    console.log(`debounced · ${where} · ${status} was pinged for this pane under DEBOUNCE_MS ago`);
+  if (shouldDebounce(paneId, as)) {
+    console.log(`debounced · ${where} · ${as} was pinged for this pane under DEBOUNCE_MS ago`);
     return;
   }
-  await sendMainPings(pings, { paneId, where, title, channels, describe: describeError });
+  await sendMainPings(pings, { paneId, where, title: statusTitle(context, event, as), channels, describe: describeError });
 }

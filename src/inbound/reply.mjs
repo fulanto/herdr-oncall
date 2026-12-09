@@ -1,6 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  agentDetectionSkipped,
+  askedPing,
+  askedQuestion,
   blockedSnippet,
   callState,
   chatPartsDeliverable,
@@ -11,6 +14,7 @@ import {
   currentPaneStatus,
   dialogChoices,
   dialogFingerprint,
+  dialogTextEntry,
   envFlag,
   extractStartPayload,
   fetchedImages,
@@ -23,9 +27,12 @@ import {
   optionKeyboard,
   ownedElsewhere,
   paneStatePath,
+  pasteText,
   pendingPair,
   PING_TTL_MS,
+  promptBoxAtBottom,
   readPaneScreen,
+  readPaneScreenAnsi,
   roleSettings,
   rolesActive,
   runHerdr,
@@ -35,6 +42,7 @@ import {
   sendTelegram,
   sessionDialog,
   sessionDialogBody,
+  sleep,
   stateDir,
   statusTitle,
   telegramAnswerCallback,
@@ -44,7 +52,7 @@ import {
   writeFileAtomic,
 } from "../lib/index.mjs";
 import { describeError } from "./poller.mjs";
-import { OFF_NOTICE, routeChatMessage } from "./main-inbox.mjs";
+import { OFF_NOTICE, inputDraft, routeChatMessage, routeToMain } from "./main-inbox.mjs";
 
 const NAMED_KEYS = {
   enter: "enter",
@@ -161,6 +169,12 @@ export function rememberOutbound(record, now = Date.now()) {
     // ({ agent, file, id, asks, ... }), when one could be matched: what tells
     // a redrawn dialog from a different one (staleDialog).
     call: record.call,
+    // A question the agent asked by message (askedQuestion): which of the
+    // call's questions this ping is about, the answers given to the ones
+    // before it, and the questions themselves ({ item, answers, questions }).
+    // A reply is read against what its ping showed, whatever the screen and
+    // the session say by then.
+    asked: record.asked,
     at: now,
   };
   writeJson(path, store);
@@ -199,9 +213,10 @@ export function usableCardFor(paneId, callId, { now = Date.now(), state = callSt
 // pressed), or undefined, when a new one is due. Herdr can report `blocked`
 // again for a dialog that never went away; only a dialog with a call to go by
 // can be recognised, and a form never is (its call stays the same while its
-// questions change).
+// questions change). A question asked by message is: each of its questions has
+// a ping of its own, and the one before it is spent by the time the next is out.
 export function alreadyShown(paneId, call, { state = callState, openPanel = openPanelFor, now = Date.now() } = {}) {
-  if (!call?.id || call.asks) {
+  if (!call?.id || (call.asks && !call.waits)) {
     return undefined;
   }
   if (openPanel(paneId)?.callId === call.id) {
@@ -362,26 +377,9 @@ export function staleDialog(paneId, pingStatus, fingerprint, deps = {}) {
   }
   const dialogUp = screenHasLiveDialog(screen) || screenHasOpenMenu(screen);
   const refuse = (reason) => ({ status: 1, stale: true, reason, screen, stderr: "dialog changed since this ping" });
-  if (call?.id && !call.asks) {
-    const state = (deps.callState ?? callState)(call);
-    if (state === "answered") {
-      return refuse(dialogUp ? "changed" : "gone");
-    }
-    if (state === "open") {
-      if (!dialogUp) {
-        return refuse("gone");
-      }
-      // Two calls can be open at once (one approved and still running); the
-      // dialog up must be this call's. When the screen names no call at all,
-      // the fingerprint below decides.
-      const onScreen = (deps.screenCall ?? ((text) => sessionDialog(paneId, text, { run: deps.run ?? runHerdr })?.call))(screen);
-      if (onScreen?.id === call.id) {
-        return undefined;
-      }
-      if (onScreen?.id) {
-        return refuse("changed");
-      }
-    }
+  const byCall = callVerdict(paneId, call ?? {}, screen, dialogUp, deps);
+  if (byCall) {
+    return byCall === "same" ? undefined : refuse(byCall);
   }
   if (!fingerprint) {
     return undefined;
@@ -390,6 +388,44 @@ export function staleDialog(paneId, pingStatus, fingerprint, deps = {}) {
     return undefined;
   }
   return refuse(dialogUp ? "changed" : "gone");
+}
+
+// What the ping's call says about the dialog on screen: "same" (it is still
+// that call's, go ahead), "changed" or "gone" (refuse, see staleDialog), or
+// nothing when the call cannot tell and the fingerprint decides: a form, a
+// ping with no call, a record that cannot be read, a screen that names no
+// call.
+function callVerdict(paneId, call, screen, dialogUp, deps) {
+  const stateOf = deps.callState ?? callState;
+  const left = dialogUp ? "changed" : "gone";
+  if (call.waits) {
+    // A question Codex asked by message draws no dialog, so the screen has
+    // nothing to compare. Its session says whether it was answered: by a user
+    // message after it, and by nothing else (callState).
+    return stateOf(call) === "answered" ? left : "same";
+  }
+  if (!call.id || call.asks) {
+    return undefined;
+  }
+  const state = stateOf(call);
+  if (state === "answered") {
+    return left;
+  }
+  return state === "open" ? openCallVerdict(paneId, call, screen, dialogUp, deps) : undefined;
+}
+
+// The call has no result yet, so its dialog has not been answered. Two calls
+// can be open at once (one approved and still running); the dialog up must be
+// this call's. When the screen names no call at all, the fingerprint decides.
+function openCallVerdict(paneId, call, screen, dialogUp, deps) {
+  if (!dialogUp) {
+    return "gone";
+  }
+  const onScreen = (deps.screenCall ?? ((text) => sessionDialog(paneId, text, { run: deps.run ?? runHerdr })?.call))(screen);
+  if (onScreen?.id === call.id) {
+    return "same";
+  }
+  return onScreen?.id ? "changed" : undefined;
 }
 
 // How a reply is typed depends on whether something is waiting for a keypress,
@@ -411,36 +447,281 @@ function deliveryStatus(paneId, live, fallbackStatus, deps) {
 
 // A dialog takes keys or a typed answer; an image is neither, and typing its
 // path into a dialog would submit the path as the answer. So a message that
-// carries an image never goes into a dialog, by any of the three ways below
-// that type into one, and nothing of it is typed: the words of such a message
-// are written around the image, not as an answer on their own.
+// carries an image never goes into a dialog, by any of the ways below that
+// type into one, and nothing of it is typed: the words of such a message are
+// written around the image, not as an answer on their own.
 function imageIntoDialog() {
   return { status: 1, refused: "image", stderr: "a dialog takes words or a button, not an image" };
 }
 
+// A reply that was not typed anywhere, and why (`refused`):
+//   "dialog"        the dialog on screen is not one words can be typed into
+//                   (see dialogTextEntry): its buttons still work
+//   "no-dialog"     herdr says the pane is waiting, and nothing on screen or
+//                   in the session says for what
+//   "draft"         the answer to a question asked by message goes in through
+//                   the prompt box, which holds unsent text (`draft`)
+//   "other-dialog"  the reply names a question asked by message, and a dialog
+//                   has come up in front of it (`screen`)
+//   "unfolded"      a question asked by message is folded out on the terminal
+//                   and its call asks more than one: what is typed there
+//                   answers the one shown, not the call
+// The ping it answered is not used up by any of them.
+function refusal(refused, stderr, more = {}) {
+  return { status: 1, refused, stderr, ...more };
+}
+
+const SUBMIT = ["enter"];
+
+function sendKeys(paneId, keys, run) {
+  return run(["pane", "send-keys", paneId, ...keys]);
+}
+
+// Each step in turn, stopping at the first one herdr refuses.
+function inOrder(steps) {
+  let result = { status: 0, stdout: "" };
+  for (const step of steps) {
+    result = step();
+    if (herdrFailed(result)) {
+      return result;
+    }
+  }
+  return result;
+}
+
+// After the key that refuses an approval, the words are the next message, and
+// that message is a prompt: herdr turns a prompt away while it still calls the
+// pane blocked, and typed any earlier the words would land in the dialog.
+// The refusal ends the turn, and for a moment herdr calls that working (two
+// runs against Codex 0.173.0: idle 0.7 s after the key in one, still working
+// at 0.3 s in the other); a prompt sent then would be held as one that
+// interrupts a turn, so the words wait that moment out, up to
+// DECLINE_SETTLE_TRIES more reads.
+// `toMain` takes the words when the pane is the main session (finishDelivery),
+// which gets every message from a chat the same way, prefix and all.
+const DECLINE_POLL_MS = 250;
+const DECLINE_TRIES = 40;
+const DECLINE_SETTLE_TRIES = 12;
+
+async function declineThenTell(paneId, text, key, { run, read, wait, toMain }) {
+  const pressed = sendKeys(paneId, [key], run);
+  if (herdrFailed(pressed)) {
+    return pressed;
+  }
+  let settling = 0;
+  for (let attempt = 0; attempt < DECLINE_TRIES; attempt++) {
+    await wait(DECLINE_POLL_MS);
+    const status = currentPaneStatus(paneId, run);
+    if (status === "blocked" || dialogTextEntry(read(paneId))) {
+      continue;
+    }
+    if (status === "working" && settling++ < DECLINE_SETTLE_TRIES) {
+      continue;
+    }
+    const told = toMain ? await toMain(text, "已拒绝。") : run(["agent", "prompt", paneId, text]);
+    return { ...told, declined: true };
+  }
+  return { status: 1, declined: true, stderr: "the pane is still waiting on something, so the words were not sent" };
+}
+
+// Words into the dialog on screen, by the way measured on its kind (see
+// dialogTextEntry). "question" is how it always was. The rest were typed the
+// same way and each went wrong in its own way: Codex's question form kept the
+// digits and dropped the rest, or left it in the prompt box; its approval and
+// Claude Code's permission dialog took the letters for shortcuts, and words
+// with none of them in were answered by the Enter, on the first choice, which
+// approves.
+async function typeIntoDialog(paneId, text, entry, { run, read, wait, toMain }) {
+  const paste = () => pasteText(paneId, text, run);
+  const submit = () => sendKeys(paneId, SUBMIT, run);
+  const toLast = entry.down ? [() => sendKeys(paneId, Array(entry.down).fill("down"), run)] : [];
+  switch (entry.kind) {
+    case "question":
+      return inOrder([() => run(["pane", "send-text", paneId, text]), submit]);
+    case "multiselect":
+      return inOrder([paste, submit, submit]);
+    case "notes":
+      return inOrder([...toLast, paste, submit]);
+    case "amend": {
+      const told = inOrder([...toLast, () => sendKeys(paneId, ["tab"], run), paste, submit]);
+      return herdrFailed(told) ? told : { ...told, declined: true };
+    }
+    case "decline":
+      return declineThenTell(paneId, text, entry.key, { run, read, wait, toMain });
+    default:
+      return refusal("dialog", "this dialog takes its buttons, not typed words");
+  }
+}
+
+// What a reply to a question Codex asked by message stands for: a digit is the
+// choice with that number, anything else is the answer as typed.
+function askedAnswer(question, text) {
+  const key = namedReplyKey(text);
+  return (key && /^[1-9]$/.test(key) ? question?.options?.[Number(key) - 1] : undefined) ?? text;
+}
+
+// A message into a pane where a question Codex asked by message is waiting
+// (askedQuestion). Folded up it is answered from the prompt box, folded out
+// where it stands, and both take a paste followed by Enter. Keys are no use
+// here: a digit typed at the folded-up question lands in the prompt box and
+// stays there, so a choice goes in as its own words.
+//
+// The first message from the prompt box answers the call as a whole, however
+// many questions it asks. Folded out, what is typed answers the one question
+// shown, so a message for a call that asks several (`several`) is not typed
+// there.
+function underQuestion(paneId, message, screen, options, several) {
+  const run = options.run ?? runHerdr;
+  if (promptBoxAtBottom(screen)) {
+    const draft = (options.inputDraft ?? ((id) => inputDraft(readPaneScreenAnsi(id, run))))(paneId);
+    if (draft) {
+      return refusal("draft", "the prompt box holds unsent text", { draft });
+    }
+  } else if (several) {
+    return refusal("unfolded", "the question is folded out on the terminal and its call asks more than one");
+  }
+  return inOrder([() => pasteText(paneId, message, run), () => sendKeys(paneId, SUBMIT, run)]);
+}
+
+// A reply to the ping of a question Codex asked by message (`options.asked`,
+// what that ping recorded: { item, answers, questions }). The reply answers
+// that one question; a call that asks several has a ping for each, and until
+// the last one is answered nothing is typed and `more` says what to ask next.
+// Then the answers go in as one message, each under its question, because one
+// message is what answers the call.
+//
+// Where the message goes does not depend on the turn still running. The tool's
+// contract is that the reply arrives as a new message: Codex takes the
+// question off the screen when the turn ends, and the answer is still wanted.
+// So with a dialog in front, nothing is typed (it would land in the dialog);
+// `options.toMain` takes the message when the ping was the main session's
+// (finishDelivery: the same road as any chat message, prefix, inbox and all);
+// otherwise it is pasted under the question while herdr calls the pane
+// blocked, and sent as a prompt once it does not.
+async function answerCard(paneId, text, live, fallbackStatus, options) {
+  const run = options.run ?? runHerdr;
+  const read = options.readScreen ?? ((id) => readPaneScreen(id, {}, run));
+  if (options.images) {
+    return imageIntoDialog();
+  }
+  const { more, message, several } = callAnswer(options.asked, text);
+  if (more) {
+    return { status: 0, stdout: "", more };
+  }
+  const waiting = () => answerWhileBlocked(paneId, message, several, read(paneId), options);
+  if (deliveryStatus(paneId, live, fallbackStatus, options) === "blocked") {
+    return waiting();
+  }
+  if (options.toMain) {
+    return options.toMain(message);
+  }
+  const prompted = run(["agent", "prompt", paneId, message]);
+  return isAgentBlockedError(prompted) ? waiting() : prompted;
+}
+
+// This reply as one more answer to the call's questions: `more` (what the
+// next ping records) while a question is still to be asked, else the `message`
+// that answers the call, a line per question when it asked `several`.
+function callAnswer(asked, text) {
+  const item = asked.item ?? 0;
+  const answers = [...(asked.answers ?? []), askedAnswer(asked.questions[item], text)];
+  if (answers.length < asked.questions.length) {
+    return { more: { ...asked, item: item + 1, answers } };
+  }
+  const several = asked.questions.length > 1;
+  return { several, message: several ? asked.questions.map((question, index) => `${question.title} → ${answers[index]}`).join("\n") : answers[0] };
+}
+
+// The answer to a question asked by message, for a pane herdr calls blocked.
+function answerWhileBlocked(paneId, message, several, screen, options) {
+  if (dialogTextEntry(screen)) {
+    return refusal("other-dialog", "a dialog has come up in front of the question", { screen });
+  }
+  if (options.toMain) {
+    return options.toMain(message);
+  }
+  const open = (options.askedQuestion ?? askedQuestion)(paneId, { run: options.run ?? runHerdr });
+  if (open?.call.id !== options.call.id) {
+    return refusal("no-dialog", "herdr calls the pane blocked, and the question is not what it waits on");
+  }
+  return underQuestion(paneId, message, screen, options, several);
+}
+
+// A reply for a pane where something is waiting. A key is a key, as it always
+// was. Words go by what is waiting: the dialog on screen (typeIntoDialog), or
+// the question Codex asked by message, which draws no dialog and takes the
+// message as its answer (underQuestion). With neither, herdr calls the pane
+// blocked and nothing says for what, and nothing is typed: whatever is up
+// would read the characters as its keys. The one exception is an agent whose
+// state an integration reports (Herdr 0.9.0: Pi, OpenCode and the like): it
+// draws no menu at all, waits for words, and gets them as before.
+//
+// A reply to the ping of such a question never gets here (answerCard).
+async function intoWaiting(paneId, text, options) {
+  const run = options.run ?? runHerdr;
+  const read = options.readScreen ?? ((id) => readPaneScreen(id, {}, run));
+  const screen = read(paneId);
+  const key = namedReplyKey(text);
+  const entry = dialogTextEntry(screen);
+  if (options.images) {
+    return imageIntoDialog();
+  }
+  if (entry) {
+    return intoDialog(paneId, text, entry, key, { run, read, wait: options.wait ?? sleep, toMain: options.toMain });
+  }
+  const asked = (options.askedQuestion ?? askedQuestion)(paneId, { run });
+  if (asked) {
+    // The message as it was written: it names no question, and one message
+    // answers the call.
+    return underQuestion(paneId, text, screen, options, asked.questions.length > 1);
+  }
+  return withNothingUp(paneId, text, key, options, run);
+}
+
+// herdr calls the pane blocked, and neither a dialog nor a question says for
+// what.
+function withNothingUp(paneId, text, key, options, run) {
+  if (key) {
+    return sendKeys(paneId, [key], run);
+  }
+  if ((options.detectionSkipped ?? agentDetectionSkipped)(paneId, run)) {
+    return inOrder([() => run(["pane", "send-text", paneId, text]), () => sendKeys(paneId, SUBMIT, run)]);
+  }
+  return refusal("no-dialog", "herdr calls the pane blocked, and no dialog was recognised on its screen");
+}
+
+// Into the dialog on screen. A single character is a key only where the dialog
+// takes it for one: checkboxes tick on a digit, which answers nothing, and a
+// field that is being typed in takes it as text. There it is words like any
+// other.
+function intoDialog(paneId, text, entry, key, { run, read, wait, toMain }) {
+  const wordsHere = entry.kind === "multiselect" || entry.typing;
+  if (key && !(key.length === 1 && wordsHere)) {
+    return sendKeys(paneId, [key], run);
+  }
+  return typeIntoDialog(paneId, text, entry, { run, read, wait, toMain });
+}
+
 // `options.prompt` is what `agent prompt` sends when it is not `text` (a chat
 // message with its images as path lines); `options.images` counts the images
-// it carries, which keeps it out of any dialog.
-export function deliverReply(paneId, text, fallbackStatus, options = {}) {
+// it carries, which keeps it out of any dialog. Beyond herdr's own result, the
+// answer can say `stale` (staleDialog), `refused` (nothing was typed, see
+// refusal), `declined` (an approval was refused and the words handed to the
+// agent as what to do instead), `more` (answerCard: the next question of the
+// call is due) or `routed` (`options.toMain` took the words as a message for
+// the main session: answerCard, or after a refused approval).
+export async function deliverReply(paneId, text, fallbackStatus, options = {}) {
   const run = options.run ?? runHerdr;
   const live = currentPaneStatus(paneId, run);
   const stale = staleDialog(paneId, fallbackStatus, options.fingerprint, options);
   if (stale) {
     return stale;
   }
-  const plan = classifyDelivery(deliveryStatus(paneId, live, fallbackStatus, options), text);
-  if (plan.mode !== "prompt" && options.images) {
-    return imageIntoDialog();
+  if (options.call?.waits && options.asked?.questions?.length) {
+    return answerCard(paneId, text, live, fallbackStatus, options);
   }
-  if (plan.mode === "keys") {
-    return run(["pane", "send-keys", paneId, ...plan.keys]);
-  }
-  if (plan.mode === "text-enter") {
-    const typed = run(["pane", "send-text", paneId, text]);
-    if (herdrFailed(typed)) {
-      return typed;
-    }
-    return run(["pane", "send-keys", paneId, "enter"]);
+  if (deliveryStatus(paneId, live, fallbackStatus, options) === "blocked") {
+    return intoWaiting(paneId, text, options);
   }
   const prompted = run(["agent", "prompt", paneId, options.prompt ?? text]);
   if (isAgentBlockedError(prompted)) {
@@ -451,14 +732,7 @@ export function deliverReply(paneId, text, fallbackStatus, options = {}) {
     if (stale) {
       return stale;
     }
-    if (options.images) {
-      return imageIntoDialog();
-    }
-    const typed = run(["pane", "send-text", paneId, text]);
-    if (herdrFailed(typed)) {
-      return typed;
-    }
-    return run(["pane", "send-keys", paneId, "enter"]);
+    return intoWaiting(paneId, text, options);
   }
   return prompted;
 }
@@ -612,51 +886,319 @@ export async function readyChatParts(parts, { fetchImages, channel }) {
   return undefined;
 }
 
+// What the user is told when a reply was not typed anywhere (deliverReply's
+// `refused`), and the same for the log. The ping it answered was not used up:
+// it can still be tapped, or quoted again.
+export function refusedNotice(result) {
+  switch (result.refused) {
+    case "image":
+      return { text: "确认框只能用文字或按钮回答，这条带图片，没送", log: "a dialog is up and the message carries an image" };
+    case "dialog":
+      return { text: "这个确认框不能用文字回答，请点按钮", log: "the dialog on screen takes its buttons, not typed words" };
+    case "draft":
+      return {
+        text: `终端输入框里有没发出的内容「${shortDraft(result.draft)}」，回答要从那里送进去，这条没送；回到电脑清掉或发出它以后再回一次`,
+        log: "the prompt box the answer goes through holds unsent text",
+      };
+    case "other-dialog":
+      return { text: "屏幕上现在是另一个确认框，这条没送；先处理那一个，再回这条", log: "a dialog has come up in front of the question" };
+    case "unfolded":
+      return {
+        text: "这个提问在终端上展开着，里面不止一题，这条没送；请回到电脑上答，或者把它收起后再回这条",
+        log: "the question is folded out on the terminal and its call asks more than one",
+      };
+    default:
+      return {
+        text: "herdr 说这个 pane 在等确认，但屏幕上没认出确认框，这条没送；请回到电脑看一下",
+        log: "herdr calls the pane blocked and no dialog was recognised on its screen",
+      };
+  }
+}
+
+function shortDraft(text, limit = 40) {
+  const chars = Array.from(String(text ?? "").replace(/\s+/g, " ").trim());
+  return chars.length > limit ? `${chars.slice(0, limit).join("")}…` : chars.join("");
+}
+
+// What deliverReply is handed for a chat reply: what the reply is checked
+// against, and every edge the caller passed in.
+function replyDelivery(target, parts, deps) {
+  const settings = deps.settings ?? roleSettings();
+  return {
+    fingerprint: replyFingerprint(target),
+    call: target.explicit ? target.call : undefined,
+    // A reply to the ping of a question asked by message (answerCard).
+    asked: target.explicit && target.call?.waits ? target.asked : undefined,
+    // Words that become a message for the main session (the answer to such a
+    // question, or what to do instead of a command that was refused) go the
+    // way every chat message for it does.
+    toMain:
+      target.layout === "main" && rolesActive(settings)
+        ? (message, lead) => answerToMain(target, message, { ...deps, settings, lead })
+        : undefined,
+    run: deps.run,
+    wait: deps.wait,
+    callState: deps.callState,
+    screenCall: deps.screenCall,
+    askedQuestion: deps.askedQuestion,
+    detectionSkipped: deps.detectionSkipped,
+    prompt: chatPartsPrompt(parts),
+    images: fetchedImages(parts),
+  };
+}
+
+// A ping that named itself has had its answer, and cannot be pressed again.
+function spend(target) {
+  if (target.explicit && target.messageId) {
+    markOutbound(target.messageId, { spent: "sent" });
+  }
+}
+
+// The words went the main session's way (`routed` is what routeToMain made of
+// them, and it has already told the chat). Typed in, or kept in the main
+// session's inbox to go in when it can: either way this ping has had its
+// answer. A dialog that was refused is gone whatever became of the words.
+function routedOutcome(target, result) {
+  const { routed } = result;
+  const declined = Boolean(result.declined);
+  if (routed.delivered || routed.stashed || declined) {
+    spend(target);
+  }
+  if (declined) {
+    console.log(`declined · ${target.where || target.paneId} · the words ${routedFate(routed)}`);
+  }
+  return { ok: Boolean(routed.delivered), paneId: target.paneId, routed, ...(declined ? { declined: true } : {}) };
+}
+
+function routedFate(routed) {
+  if (routed.delivered) {
+    return "went to the main session as a message";
+  }
+  return routed.stashed ? "wait in the main session's inbox" : "did not go in";
+}
+
+// Nothing was typed anywhere: the chat is told why, and the ping was not used
+// up, so a card that was tapped gets its buttons back. A dialog standing in
+// front of the question gets a card of its own.
+async function answerRefused(target, result, deps) {
+  const where = target.where || target.paneId;
+  const notice = refusedNotice(result);
+  console.log(`refused · ${where} · ${notice.log}`);
+  if (result.refused === "other-dialog") {
+    return offerDialogInFront(target, result.screen, notice, deps);
+  }
+  await deps.ack(`${notice.text} · ${where}`, { usable: true });
+  return { ok: false, refused: result.refused, paneId: target.paneId };
+}
+
+// Words on an approval refused it: whether the words then went in is said
+// apart from that, since the dialog is gone either way.
+async function ackDeclined(where, result, ok, ack) {
+  console.log(`declined · ${where} · ${ok ? "the words went in as what to do instead" : `the words did not go in: ${herdrErrorText(result)}`}`);
+  await ack(ok ? `已拒绝，并把你的话交给了 agent · ${where}` : `已拒绝，但你的话没送进去 · ${where}\n${herdrErrorText(result)}`);
+}
+
+// `sent`, with what of the message did not make it, or `failed` with herdr's
+// reason.
+function deliveredAck(where, parts, result, ok) {
+  const missing = undeliveredNote(parts);
+  return ok ? `sent · ${where}${missing ? `\n${missing}` : ""}` : `failed · ${where}\n${herdrErrorText(result)}`;
+}
+
+// The key or the words went to herdr: the ping is spent when they landed (a
+// dialog that was refused is gone whether or not the words followed it), and
+// the chat hears what happened.
+async function ackDelivered(target, parts, result, ack) {
+  const where = target.where || target.paneId;
+  const ok = !herdrFailed(result);
+  const declined = Boolean(result?.declined);
+  if ((ok || declined) && target.status === "blocked") {
+    spend(target);
+  }
+  if (declined) {
+    await ackDeclined(where, result, ok, ack);
+  } else {
+    await ack(deliveredAck(where, parts, result, ok));
+  }
+  const outcome = { ok, paneId: target.paneId, mode: classifyDelivery(target.status, chatPartsText(parts)).mode };
+  if (declined) {
+    outcome.declined = true;
+  }
+  return outcome;
+}
+
 // Delivers a chat message (its parts, see lib/chat-images.mjs) into its pane
 // and acks it. `deps.channel` is where the ack and any follow-on question go;
 // `deps.ack` overrides only the ack, for a channel that reports on the message
 // tapped rather than with a new one.
+//
+// The ack says what happened and nothing more: `sent` only when the words or
+// the key went where an answer goes. Words on an approval refuse it (a
+// decision the user made: words cannot approve) and say so; a reply that
+// could not be typed says why, and leaves its ping usable.
 export async function finishDelivery(target, parts, deps) {
-  const { channel } = deps;
-  const ack = deps.ack ?? channel.reply;
-  const text = chatPartsText(parts);
-  const where = target.where || target.paneId;
+  const acking = { ...deps, ack: deps.ack ?? deps.channel.reply };
   // Which question this reply is about to answer, read before it lands, so the
   // one that replaces it can be told apart from it afterwards.
   const answered = target.status === "blocked" ? liveDialog(target.paneId, deps) : undefined;
-  const result = deliverReply(target.paneId, text, target.status, {
-    fingerprint: replyFingerprint(target),
-    call: target.explicit ? target.call : undefined,
-    run: deps.run,
-    callState: deps.callState,
-    screenCall: deps.screenCall,
-    prompt: chatPartsPrompt(parts),
-    images: fetchedImages(parts),
-  });
+  const result = await deliverReply(target.paneId, chatPartsText(parts), target.status, replyDelivery(target, parts, acking));
   if (result?.stale) {
-    return answerStale(target, result, { ...deps, ack });
+    return answerStale(target, result, acking);
+  }
+  if (result?.more) {
+    return askNext(target, result.more, acking);
+  }
+  if (result?.routed) {
+    return routedOutcome(target, result);
   }
   if (result?.refused) {
-    // The card was not used up: it can still be tapped, or quoted with words.
-    console.log(`refused · ${where} · a dialog is up and the message carries an image`);
-    await ack(`确认框只能用文字或按钮回答，这条带图片，没送 · ${where}`);
-    return { ok: false, refused: result.refused, paneId: target.paneId };
+    return answerRefused(target, result, acking);
   }
-  const ok = !herdrFailed(result);
-  if (ok && target.explicit && target.messageId && target.status === "blocked") {
-    markOutbound(target.messageId, { spent: "sent" });
-  }
-  const missing = undeliveredNote(parts);
-  await ack(
-    ok
-      ? `sent · ${where}${missing ? `\n${missing}` : ""}`
-      : `failed · ${where}\n${herdrErrorText(result)}`,
-  );
-  const outcome = { ok, paneId: target.paneId, mode: classifyDelivery(target.status, text).mode };
-  if (ok && answered && (await followForm(target, answered, deps))) {
+  const outcome = await ackDelivered(target, parts, result, acking.ack);
+  // What is followed is a form moving to its next question in place, which
+  // herdr reports nothing for. A refused approval has no next question: the
+  // agent goes back to work on what it was told, and a dialog it raises then
+  // is a new blocked event, pinged by the hook. Followed here, the lines the
+  // agent prints about the refusal ("Setting permissions … Not run · rejected")
+  // were read as a prompt and pinged as one.
+  if (outcome.ok && answered && !outcome.declined && (await followForm(target, answered, deps))) {
     outcome.followed = true;
   }
   return outcome;
+}
+
+// The words for the main session, as the message they are: the road every chat
+// message for the main session takes (routeToMain), so it carries the chat's
+// prefix, waits in the inbox while the session cannot take it, and its answer
+// comes back as a reply. What routeToMain tells the chat is said through
+// `ack`, so a card that was tapped reports on itself, after `deps.lead` (what
+// already happened: an approval was refused).
+async function answerToMain(target, message, deps) {
+  let said = false;
+  const lead = deps.lead ?? "";
+  const channel = {
+    ...deps.channel,
+    reply: async (text) => {
+      said = true;
+      return deps.ack(`${lead}${text}`);
+    },
+  };
+  const outcome = await routeToMain(textParts(message), {
+    channel,
+    messageId: deps.messageId ?? target.messageId,
+    settings: deps.settings,
+    run: deps.run,
+    now: deps.now,
+    log: deps.log,
+  });
+  if (!said) {
+    // The one case routeToMain leaves to the poller: the main session's name
+    // is missing for the moment.
+    await deps.ack(`${lead}${outcome.stashed ? "已暂存，主会话能接收时自动送" : "没送进去"}`);
+  }
+  return { status: 0, stdout: "", routed: outcome };
+}
+
+// One question of a call that asks several has its answer (`more`: which one
+// is next, and the answers so far). Nothing was typed: the call is answered by
+// one message, once the last question has its answer. This ping is done with,
+// and the next question goes out as its own, on the same channel, under the
+// same heading.
+async function askNext(target, more, deps) {
+  const { channel, ack } = deps;
+  const where = target.where || target.paneId;
+  const count = more.questions.length;
+  if (target.messageId) {
+    markOutbound(target.messageId, { spent: "sent" });
+  }
+  console.log(`noted · ${where} · question ${more.item} of ${count} has its answer, asking the next`);
+  await ack(`记下了，这是第 ${more.item}/${count} 题；答完最后一题一起送进去 · ${where}`);
+  const next = askedPing(more.questions, more.item);
+  const title = target.title || statusTitle({}, {}, "blocked");
+  const message = target.layout === "main" ? mainBlockedText(next.body) : composeMessage(title, where, "blocked", next.body);
+  try {
+    const messageId = await channel.ping(message, { options: next.options });
+    rememberOutbound({
+      messageId,
+      paneId: target.paneId,
+      status: "blocked",
+      where: target.where,
+      title,
+      options: next.options,
+      channel: channel.name,
+      text: message,
+      layout: target.layout,
+      call: target.call,
+      asked: more,
+    });
+  } catch (error) {
+    console.error(`next question failed · ${where}: ${describeError(error)}`);
+    await channel.reply(`下一题没发出去（${describeError(error)}），请回到电脑处理`).catch(() => {});
+    return { ok: false, more: true, paneId: target.paneId };
+  }
+  return { ok: true, more: true, paneId: target.paneId };
+}
+
+// The dialog on `screen` and the card for it that can still be pressed, if it
+// has one.
+function dialogOnScreen(target, screen, deps) {
+  const dialog = sessionDialog(target.paneId, screen, { run: deps.run ?? runHerdr });
+  const existing = dialog?.call?.id ? usableCardFor(target.paneId, dialog.call.id, { state: deps.callState ?? callState }) : undefined;
+  return { dialog, existing };
+}
+
+// A card for the dialog on `screen`, under the heading of the ping `target`.
+// Throws when it could not be sent.
+async function sendDialogCard(target, screen, dialog, deps) {
+  const { channel } = deps;
+  const where = target.where || target.paneId;
+  const title = target.title || statusTitle({}, {}, "blocked");
+  const options = dialogChoices(screen);
+  let body = dialog?.body;
+  if (!body) {
+    saveScreen("last-blocked-screen.txt", screen);
+    body = blockedSnippet(screen);
+  }
+  const message = target.layout === "main" ? mainBlockedText(body) : composeMessage(title, where, "blocked", body);
+  const messageId = await channel.ping(message, { options });
+  rememberOutbound({
+    messageId,
+    paneId: target.paneId,
+    status: "blocked",
+    where: target.where,
+    title,
+    fingerprint: dialogFingerprint(screen),
+    options,
+    channel: channel.name,
+    text: message,
+    layout: target.layout,
+    call: dialog?.call,
+  });
+}
+
+// A reply to a question asked by message found a dialog in front of it. herdr
+// has called the pane blocked since the question was asked, so it fired no
+// event for that dialog and nobody was pinged about it: the answer stays
+// untyped, its ping stays usable, and the dialog gets a card now, unless it
+// has one.
+async function offerDialogInFront(target, screen, notice, deps) {
+  const { channel, ack } = deps;
+  const where = target.where || target.paneId;
+  const outcome = { ok: false, refused: "other-dialog", paneId: target.paneId };
+  const { dialog, existing } = dialogOnScreen(target, screen, deps);
+  if (existing) {
+    await ack(`${notice.text} · ${where}\n那个确认框已经有一张卡片了，请点那一张`, { usable: true });
+    return outcome;
+  }
+  await ack(`${notice.text} · ${where}\n那个确认框的卡片在下面`, { usable: true });
+  try {
+    await sendDialogCard(target, screen, dialog, deps);
+    return { ...outcome, offered: true };
+  } catch (error) {
+    console.error(`card for the dialog in front failed · ${where}: ${describeError(error)}`);
+    await channel.reply(`那个确认框的卡片没发出去（${describeError(error)}），请回到电脑处理`).catch(() => {});
+    return outcome;
+  }
 }
 
 // A reply that was not pressed must not leave the user with a dead card. The
@@ -667,7 +1209,6 @@ export async function finishDelivery(target, parts, deps) {
 // case where nothing to press is right.
 async function answerStale(target, result, deps) {
   const { channel, ack } = deps;
-  const run = deps.run ?? runHerdr;
   const where = target.where || target.paneId;
   if (target.messageId) {
     markOutbound(target.messageId, { spent: "stale" });
@@ -678,8 +1219,7 @@ async function answerStale(target, result, deps) {
     return { ok: false, stale: true, handled: true, paneId: target.paneId };
   }
   const screen = result.screen;
-  const dialog = sessionDialog(target.paneId, screen, { run });
-  const existing = dialog?.call?.id ? usableCardFor(target.paneId, dialog.call.id, { state: deps.callState ?? callState }) : undefined;
+  const { dialog, existing } = dialogOnScreen(target, screen, deps);
   if (existing) {
     console.log(`stale · ${where} · dialog changed, not sent; it already has a card`);
     await ack(`弹框变了，没按 · ${where}\n现在的弹框已经有一张卡片了，请点那一张`);
@@ -689,29 +1229,8 @@ async function answerStale(target, result, deps) {
   // Said first, so on a chat where the ack is its own message it sits above
   // the card it points to.
   await ack(`弹框变了，没按 · ${where}\n已换成下面这张新卡片`);
-  const title = target.title || statusTitle({}, {}, "blocked");
-  const options = dialogChoices(screen);
-  let body = dialog?.body;
-  if (!body) {
-    saveScreen("last-blocked-screen.txt", screen);
-    body = blockedSnippet(screen);
-  }
-  const message = target.layout === "main" ? mainBlockedText(body) : composeMessage(title, where, "blocked", body);
   try {
-    const messageId = await channel.ping(message, { options });
-    rememberOutbound({
-      messageId,
-      paneId: target.paneId,
-      status: "blocked",
-      where: target.where,
-      title,
-      fingerprint: dialogFingerprint(screen),
-      options,
-      channel: channel.name,
-      text: message,
-      layout: target.layout,
-      call: dialog?.call,
-    });
+    await sendDialogCard(target, screen, dialog, deps);
     return { ok: false, stale: true, replaced: true, paneId: target.paneId };
   } catch (error) {
     console.error(`replacement card failed · ${where}: ${describeError(error)}`);

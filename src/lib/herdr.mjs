@@ -148,12 +148,18 @@ export function agentDetectionSkipped(paneId, run = runHerdr) {
 // Is this pane really waiting on a human? The screen is the primary witness,
 // but an agent whose lifecycle a hook owns can be genuinely blocked with no
 // menu drawn at all, and then Herdr's own status is the only witness there is.
+// So can Codex after a question it asked by message (`asked`: its session has
+// one that no user message has followed, see askedQuestion). It draws no
+// dialog, and herdr's status is no witness for it either way: herdr calls the
+// pane blocked while the turn goes on and done once it ends, with the question
+// off the screen and still unanswered. The session alone says it waits.
 // Pure so the hook's decision is testable without spawning anything.
 export function decideBlockedReal({
   screenReadable = true,
   screenLive,
   detectionSkipped,
   stillBlocked: blocked,
+  asked = false,
 }) {
   if (!screenReadable) {
     // After a few seconds of retries a blank pane is a redraw or a dead pane,
@@ -166,6 +172,9 @@ export function decideBlockedReal({
   }
   if (detectionSkipped === true && blocked) {
     return "hook-authoritative";
+  }
+  if (asked) {
+    return "asked";
   }
   return false;
 }
@@ -225,6 +234,33 @@ export function extractReadText(payload) {
 
 export function stripAnsi(text) {
   return String(text ?? "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
+// Words as a terminal may be handed them: \r\n and \r to \n, a tab to a space,
+// every other control character out. A live terminal reads its input as keys,
+// so an ESC inside a message is the start of a key sequence, and one that
+// spells the end of a paste would cut the paste short.
+export function typedText(raw) {
+  return (
+    String(raw ?? "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/\t/g, " ")
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/g, "")
+      .trim()
+  );
+}
+
+// The words as one paste (bracketed paste: ESC[200~ … ESC[201~). `pane
+// send-text` writes its argument as it is, in one write, and an agent's TUI
+// takes characters that arrive together as typing: Codex reads an Enter that
+// follows within 120 ms as a line break, and a dialog reads each character as
+// one of its keys. Marked as a paste, the whole text goes where the cursor is,
+// line breaks included, and the Enter after it submits (measured on Codex
+// 0.173 and Claude Code 2.1: its prompt box, a question folded up or out, the
+// notes of a question form, a permission dialog's reason).
+export function pasteText(paneId, text, run = runHerdr) {
+  return run(["pane", "send-text", paneId, `\x1b[200~${typedText(text)}\x1b[201~`]);
 }
 
 export function readPaneScreen(paneId, options = {}, run = runHerdr) {

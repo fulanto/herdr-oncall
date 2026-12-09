@@ -135,9 +135,26 @@ A blocked ping carries the dialog and one button per option: a card in Feishu, a
 
 A test ping is a ping too, one with no pane. A reply to it reaches no pane, and while it is your latest ping neither does a plain message that would have gone to the pane of your latest ping (see [Check a channel](#check-a-channel)).
 
-What your text does depends on the pane at that moment. If a dialog is waiting, the text answers it: a single letter or digit, or a key name (`esc`, `enter`, `tab`, `space`, `up`, `down`, `left`, `right`), is pressed as that key, and anything else is typed in and submitted. Otherwise the text goes in as a new prompt.
+What your text does depends on the pane at that moment. With nothing waiting, it goes in as a new prompt. With a dialog waiting, a single letter or digit, or a key name (`esc`, `enter`, `tab`, `space`, `up`, `down`, `left`, `right`), is pressed as that key. Anything longer is words, and words go in the way that dialog takes them:
 
-The answer comes back as `sent · <where>`, or as `failed · <where>` with Herdr's error. A ping can be answered for 24 hours.
+| what is waiting | what your words do |
+|---|---|
+| a question from Claude Code (one choice, or a form) | they are its free answer |
+| a question from Claude Code with checkboxes | they are its free answer and it is submitted. Its card has no buttons: a tap would tick a box and answer nothing, so here even a single digit is words |
+| Codex's question form | they go in as the note on `None of the above` |
+| a command or permission approval (Claude Code or Codex) | it is refused, and your words go to the agent as what to do instead. Words never approve anything: to approve, tap the button |
+| a dialog Oncall does not know | nothing is typed, and you are told so. The buttons still work |
+
+A question Codex asks with `request_user_input_async` is not a dialog: Codex goes on working and shows the question as two lines above its prompt box, or ends its turn and takes it off the screen. It gets a card like any other question, read from Codex's session: the title, one button per choice. Tap a choice, or quote the card and type your own answer; either goes in as a message, which is how Codex wants it. The card stays good after the turn has ended, for as long as you have not sent that pane anything else since the question; after that it answers `这个确认已经处理过了`. When one call asks several questions you get a card for each, and the answers go in together once the last one is answered (`记下了，这是第 1/2 题；答完最后一题一起送进去`).
+
+The answer comes back as one of:
+
+- `sent · <where>`: the key was pressed, or your words went in as the answer.
+- `已拒绝，并把你的话交给了 agent · <where>`: your words refused an approval and were handed to the agent.
+- a line that says why nothing was typed (a dialog that takes no words, a message with a picture, unsent text in the prompt box your answer has to go through, another dialog in front of the question). The ping is not used up: tap it or quote it again.
+- `failed · <where>` with Herdr's error.
+
+A ping can be answered for 24 hours.
 
 **A late tap presses nothing wrong.** Before a button or a quoted reply reaches a dialog, Oncall checks that the dialog on screen is still the one the ping was about.
 
@@ -246,6 +263,7 @@ drover runs a main session that you talk to, orchestrators it starts (`orch-*`),
 - It goes out once per dialog. A different dialog starts the clock over, and one that leaves the screen is forgotten.
 - With no phone channel paired, it opens the panel instead.
 - A dialog only counts while Herdr does not report the pane as `working`, since an agent can print dialog text of its own.
+- A question Codex asked by message (`request_user_input_async`) is not on the screen to leave it: it counts until a message has answered it, whether its turn is still running or has ended.
 
 **What the main session's done sends.** With `MAIN_DONE_PING=relay` (drover's setting; the default `always` pings every turn), only:
 
@@ -254,6 +272,8 @@ drover runs a main session that you talk to, orchestrators it starts (`orch-*`),
 - a turn cut short by an API error: `主会话这一轮被接口错误打断了，回复「继续」让它接着做`.
 
 Everything else is quiet, and the done panel on the Mac opens as before. These pings carry only the main session's words: no title, no location line.
+
+A Codex main session can ask a question by message and end its turn at once. The question is then off the screen and Herdr says done, possibly without ever having said blocked. That done still sends the question's card (and opens its panel instead of the done panel), one card per question however many events name it, next to whatever the rules above send for the turn.
 
 **The chat is a line to the main session** (`BARE_MESSAGE_TARGET=main`). A message that quotes no ping goes to the main session, found by name each time. Quoting a ping or tapping a button still answers that ping's pane.
 
@@ -268,6 +288,9 @@ The reply says what became of your message:
 | is idle | goes in | `已送达主会话` |
 | is working, on Claude Code | goes in; Claude Code takes it next | `已送达，主会话正在处理上一件事，会接着看` |
 | has a dialog or a question up | waits until that is answered | `主会话在等确认：<question>。先回那条确认通知；你这条已暂存，确认完自动送` |
+| is on Codex, working, with a question it asked by message folded up above an empty prompt box | goes in, and is the answer to that question | `已送达，主会话正等着回答一个提问，这条就是给它的回答` |
+| has that question folded out on the terminal | waits until it is answered or folded up again | `主会话的提问「…」正在终端上展开着，你这条已暂存，它答完或收起后自动送` |
+| is blocked according to Herdr, with no dialog Oncall can find | waits until Herdr stops saying so | `主会话在等确认，但屏幕上没认出是哪个确认框，也没有对应的通知，请回到电脑看一下；你这条已暂存，它不等了自动送` |
 | has unsent text in its input box | waits; `/send` clears the box and sends | `终端输入框里有没发出的内容「…」，你这条已暂存。回 /send 清空草稿后送入，或者回到电脑处理` |
 | is mid-turn on Codex | waits until Codex stops | `主会话正在处理上一件事（Codex 收到新消息会打断当前这一轮），你这条已暂存，它停下就送` |
 | has no name for a moment (restarting) | waits up to 30 seconds, then is dropped | `没找到主会话（herdr 里名为 <name> 的 agent），在主会话里跑 drover main-register` |
@@ -275,6 +298,8 @@ The reply says what became of your message:
 | cannot be reached, because no Herdr is listening | is turned away at once | `没送进去：herdr 连不上（<socket>）：…` (see [More than one Herdr session](#more-than-one-herdr-session)) |
 
 A waiting message goes in by itself, in order, as soon as the main session can take it. One still waiting after 30 minutes is mentioned once (`还没送进去：「…」（…），仍在暂存`) and kept. A dialog the main session raises while one of your messages still waits for its answer is pinged at once, without the panel's wait.
+
+Two kinds of answer to the main session's own cards go in by this same table, prefix and all, because they reach it as a message: a tap or quoted words on the card of a question it asked by message, and the words you quote under the card of a command approval, after they have refused it (`已拒绝。已送达主会话`).
 
 **Chat commands** are handled by Oncall and never typed into a pane:
 
@@ -313,19 +338,22 @@ Sent or answered:
 | `sent · <channel> · <where>` | the ping went out on that channel |
 | `<channel> ping failed · <where>: …` | the channel refused it or could not be reached |
 | `panel sent · <where>` | answered on the panel (`panel delivery failed · <where>: …` when Herdr refused the answer) |
+| `panel declined · <where> · the words went in as what to do instead` | words typed on the panel refused an approval and went to the agent |
+| `panel noted · <where> · question 1 of 2 has its answer` | one question of a call that asks several by message; nothing is typed until the last has its answer |
+| `panel follows on · <where> · …` | the panel came back: on a form's next question (no detail), `question 2 of 2`, `showing the dialog that is up now` after a click that was not pressed, or `the same dialog, its answer was not typed` |
 
 Not sent, on purpose:
 
 | line | meaning |
 |---|---|
-| `not sent · <where> · the dialog left the screen during the wait (answered)` | answered before the delay ran out |
+| `not sent · <where> · the dialog left the screen during the wait (answered)` | answered before the delay ran out (a question asked by message: a message answered it) |
 | `not sent · <where> · pane screen empty after the wait` | the pane read back blank after the delay |
 | `not sent · <where> · a newer blocked event for this pane took over` | a later event for the same pane owns the ping (`a newer event for this pane took the panel over` while the panel was up) |
 | `not sent · <where> · already pinged for this call` | Herdr reported the same unanswered dialog again, and its card can still be tapped (`a panel for this call is already open` when it is the panel) |
 | `not sent · <where> · no paired phone channel in CHANNEL=…` | `CHANNEL` names no paired channel |
 | `panel closed · <where> · …` | the panel closed with no answer from it: `moved-on` (answered in the terminal), `at-pane` (you got to the pane), `nothing left to answer` |
 | `panel skipped · <where> · pane is on screen` | you were already at the pane |
-| `panel not sent · <where> · …` | a click was not pressed: `the dialog changed` or `the dialog was already answered` |
+| `panel not sent · <where> · …` | a click was not pressed: `the dialog changed` or `the dialog was already answered`; or words were not typed, with the reason (the panel comes back with it under the question) |
 | `debounced · <where> · …` | the same pane and status again within `DEBOUNCE_MS`, or an event for a question already being handled |
 | `off · <status> · <pane> · oncall is off (toggled), nothing is sent; turn it back on: …` | Oncall is toggled off |
 | `ignored · <pane> · <status> is not in NOTIFY_ON=…` | `NOTIFY_ON` leaves that status out |
@@ -337,6 +365,8 @@ Herdr and the screen disagree:
 |---|---|
 | `skipped · <where> · blocked but no dialog on screen · tail: …` | Herdr said blocked and no prompt was recognised; the screen is saved to `last-skipped-screen.txt` (`blocked but pane screen empty` when the pane read back blank) |
 | `menu on screen · <where> · herdr said done` | Herdr said done with a menu still open; handled as a question |
+| `asked by message · <where> · 1 question, from the session` | no dialog on screen, and Codex's session has a question asked by message that nothing has answered; the ping is built from the session |
+| `question unanswered · <where> · herdr said done, and the turn asked one by message` | the turn ended with such a question unanswered; the done is reported by its own rules, and the question handled as a question |
 | `hook-authoritative · <where>` | an agent whose integration reports its own status; trusted with no menu on screen |
 
 Another Herdr session (see [More than one Herdr session](#more-than-one-herdr-session)):
@@ -366,8 +396,11 @@ With drover:
 | `oncall poller stopping pid=… · …` | it stood down: Oncall belongs to another session now, or another poller is on record |
 | `idle · no TELEGRAM_BOT_TOKEN in .env` / `idle · TELEGRAM_POLL is off` | why Telegram replies are not read. A line containing `Conflict` means something else is reading the same bot token |
 | `feishu idle · not paired (pair-feishu)` / `feishu idle · replies need Node 22 or later, this is …` | why Feishu replies are not read |
-| `escalated · worker · <name> · <where> · after 10 分钟` | with drover: an escalation went out. `escalation cleared · … · dialog gone` and `escalation reset · … · a different dialog is up, counting from now` say what became of the others |
+| `escalated · worker · <name> · <where> · after 10 分钟` | with drover: an escalation went out. `escalation cleared · … · dialog gone` (`question answered` for a question asked by message) and `escalation reset · … · a different dialog is up, counting from now` say what became of the others |
 | `main inbox · delivered\|stashed\|refused · <n> chars · …` | with drover: what became of a message for the main session, never its text |
+| `refused · <where> · …` | a reply was not typed anywhere, and why: the dialog takes no words, the message carries a picture, unsent text is in the prompt box, another dialog is in front of the question. Its ping can still be used |
+| `declined · <where> · the words went in as what to do instead` | words on an approval refused it and went to the agent (for the main session: `the words went to the main session as a message`, or `wait in the main session's inbox`) |
+| `noted · <where> · question 1 of 2 has its answer, asking the next` | one answer to a call that asks several questions by message; they go in together after the last |
 
 ### A ping that reads wrong
 

@@ -1,0 +1,45 @@
+  午"]. After the tool returns, do not run anything; end your turn right away with the single word WAITING. When a
+  later user message answers the question, reply with one line ANSWER=<the message>.
+
+
+? 几点出发？
+
+  • 早上
+  • 下午
+
+• WAITING
+
+  Worked for 1m 13s • 13:05
+
+
+› [飞书] 下午吧，3 点以后都行
+
+
+• ANSWER=下午吧，3 点以后都行
+
+  Worked for 13s • 13:05
+
+
+› Call the request_user_input_async tool once, with exactly one question: title "选哪个颜色？", options ["红色", "蓝
+  色"]. Right after the tool returns, without ending your turn, run the shell command: sleep 200 . Wait for that
+  command to finish. If a user message arrives meanwhile, reply with one line ANSWER=<first 30 characters of the
+  message> and stop.
+
+
+? 选哪个颜色？
+
+  • 红色
+  • 蓝色
+
+• Working (18s • esc to interrupt)
+
+• Queued follow-up inputs
+  ? 1 question
+    ⇧← to answer
+
+
+› 1
+
+  GPT-6.2-Astra low · /private/tmp/scratch-dir-00000000/work · Call the request_user_input_async tool once, with
+  exactly o…
+  tab to queue message

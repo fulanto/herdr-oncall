@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   actionCommand,
+  askedQuestion,
   attachmentLine,
   bareToMain,
   channelPaired,
@@ -15,12 +16,15 @@ import {
   ownership,
   ownershipLines,
   paneStatePath,
+  pasteText,
   pingChannels,
+  promptBoxAtBottom,
   readPaneScreen,
   readPaneScreenAnsi,
   roleSettings,
   rolesActive,
   runHerdr,
+  screenHasLiveDialog,
   screenHasOpenMenu,
   sendRemote,
   sessionChatAnswers,
@@ -29,6 +33,7 @@ import {
   stateDir,
   textParts,
   tryLock,
+  typedText,
   undeliveredNote,
   unlock,
   writeFileAtomic,
@@ -139,15 +144,11 @@ export function unreachableText(main) {
   return `没送进去：${herdrDown(main).text}。Oncall 归属的这个 herdr 没在运行；它起来以后再发一次，或者在你现在用的 herdr 里跑一次 Restart reply poller（${actionCommand("poll")}）把 Oncall 切过去`;
 }
 
-// Control characters out, \r\n and \r to \n, tabs to a space, then at most
-// `limit` characters (code points, so a CJK message is cut where it reads).
+// Control characters out, \r\n and \r to \n, tabs to a space (`typedText`),
+// then at most `limit` characters (code points, so a CJK message is cut where
+// it reads).
 export function sanitizeForAgent(raw, limit = MAX_CHARS) {
-  const text = String(raw ?? "")
-    .replace(/\r\n?/g, "\n")
-    .replace(/\t/g, " ")
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/g, "")
-    .trim();
+  const text = typedText(raw);
   const chars = Array.from(text);
   const truncated = chars.length > limit;
   return { text: truncated ? chars.slice(0, limit).join("").trimEnd() : text, chars: chars.length, truncated };
@@ -317,24 +318,38 @@ function missing(main) {
   return main.unreachable ? "unreachable" : "absent";
 }
 
-// { state, main, question?, draft? } where state is
+// { state, main, question?, draft?, seen? } where state is
 //   "unreachable" there is no herdr to ask: no telling who is there
 //   "absent"     no live agent has the name
-//   "blocked"    a dialog or a question is waiting: typing would answer it
+//   "blocked"    a dialog or a question is waiting: typing would answer it.
+//                `seen` says whether it was found on screen or in the session;
+//                when herdr's word is all there is, nobody was pinged about it
+//   "asked"      Codex asked a question by message and the prompt box under
+//                it is empty: a message goes in, and is its answer
 //   "draft"      the prompt box holds unsent text the message would join
 //   "codex-busy" Codex is mid-turn: a message would cut the turn short
 //                (measured: the half-written answer was dropped and only the
 //                new message was answered)
 //   "working"    Claude Code is mid-turn: it queues the message for after
 //   "ready"      idle, done or unknown
-export function mainState({ settings = roleSettings(), run = runHerdr } = {}) {
+//
+// herdr calls a Codex pane blocked for as long as a question asked by message
+// (request_user_input_async, see askedQuestion) has no answer, which can be
+// the rest of the turn: the question is two lines above a prompt box that
+// works as it always does. Taking herdr's word there kept every chat message
+// in the inbox until the turn ended, behind a "confirm first" notice about a
+// dialog that did not exist. So with nothing on screen, the session is asked.
+// Folded out, the question stands where the prompt box was and typing answers
+// it in place; that waits like a dialog.
+export function mainState({ settings = roleSettings(), run = runHerdr, asked = askedQuestion } = {}) {
   const main = lookupAgentByName(settings.mainAgentName, run);
   if (!main.found) {
     return { state: missing(main), main };
   }
   const screen = readPaneScreen(main.paneId, {}, run);
-  if (main.status === "blocked" || screenHasOpenMenu(screen)) {
-    return { state: "blocked", main, question: dialogQuestion(screen) };
+  const waiting = waitingState(main, screen, { run, asked });
+  if (waiting) {
+    return waiting;
   }
   if (main.kind === "claude" || main.kind === "codex") {
     const draft = inputDraft(readPaneScreenAnsi(main.paneId, run));
@@ -348,10 +363,59 @@ export function mainState({ settings = roleSettings(), run = runHerdr } = {}) {
   return { state: "ready", main };
 }
 
+// The state a dialog or a question that is waiting puts the main session in,
+// or nothing when neither is. With no dialog on screen, a Codex that herdr
+// calls blocked is asked through its session first (askedState).
+function waitingState(main, screen, { run, asked }) {
+  const onScreen = screenHasOpenMenu(screen) || screenHasLiveDialog(screen);
+  if (main.kind === "codex" && main.status === "blocked" && !onScreen) {
+    const byMessage = askedState(main, screen, { run, asked });
+    if (byMessage) {
+      return byMessage;
+    }
+  }
+  if (main.status === "blocked" || screenHasOpenMenu(screen)) {
+    return { state: "blocked", main, question: dialogQuestion(screen), seen: onScreen };
+  }
+  return undefined;
+}
+
+// A Codex main session that herdr calls blocked with no dialog on screen: the
+// state its question asked by message puts it in, or nothing when its session
+// has no such question. Folded out, the question stands where the prompt box
+// was ("blocked", `unfolded`); folded up, a message goes in through the box
+// under it ("asked"), unless the box holds unsent text ("draft").
+function askedState(main, screen, { run, asked }) {
+  const question = asked(main.paneId, { run })?.questions[0].title;
+  if (question === undefined) {
+    return undefined;
+  }
+  if (!promptBoxAtBottom(screen)) {
+    return { state: "blocked", main, question, seen: true, unfolded: true };
+  }
+  const draft = inputDraft(readPaneScreenAnsi(main.paneId, run));
+  return draft ? { state: "draft", main, draft } : { state: "asked", main, question };
+}
+
+// The states a message goes in at once in.
+function takesMessages(state) {
+  return state === "ready" || state === "working" || state === "asked";
+}
+
+// herdr says blocked and nothing was recognised: there is no ping to answer.
+const UNSEEN_DIALOG = "主会话在等确认，但屏幕上没认出是哪个确认框，也没有对应的通知，请回到电脑看一下";
+
 function stashNotice(verdict, settings) {
   switch (verdict.state) {
     case "blocked":
-      return `主会话在等确认：${verdict.question || "（确认框）"}。先回那条确认通知；你这条已暂存，确认完自动送`;
+      if (verdict.unfolded) {
+        // The message may itself be the answer to that question's ping, so it
+        // is not told to answer the ping first.
+        return `主会话的提问「${short(verdict.question)}」正在终端上展开着，你这条已暂存，它答完或收起后自动送`;
+      }
+      return verdict.seen
+        ? `主会话在等确认：${verdict.question || "（确认框）"}。先回那条确认通知；你这条已暂存，确认完自动送`
+        : `${UNSEEN_DIALOG}；你这条已暂存，它不等了自动送`;
     case "draft":
       return `终端输入框里有没发出的内容「${short(verdict.draft)}」，你这条已暂存。回 /send 清空草稿后送入，或者回到电脑处理`;
     case "codex-busy":
@@ -367,7 +431,7 @@ function stashNotice(verdict, settings) {
 function waitingReason(verdict, settings) {
   switch (verdict.state) {
     case "blocked":
-      return `主会话在等确认：${verdict.question || "（确认框）"}`;
+      return verdict.seen ? `主会话在等确认：${verdict.question || "（确认框）"}` : UNSEEN_DIALOG;
     case "draft":
       return `终端输入框里有没发出的内容「${short(verdict.draft)}」，回 /send 清空后送入`;
     case "codex-busy":
@@ -386,6 +450,8 @@ function waitingReason(verdict, settings) {
 function boardStashNotice(verdict, settings) {
   switch (verdict.state) {
     case "blocked":
+      // The board's lines are part of what send-main.mjs prints for drover,
+      // and stay as they were whether or not the dialog was recognised.
       return "主会话在等确认，已排队，确认完自动送";
     case "draft":
       return "主会话输入框里有没发出的内容，已排队，发出或清空后自动送";
@@ -531,15 +597,26 @@ function deliveredNotice(state, item, now) {
   const base =
     state === "working"
       ? "已送达，主会话正在处理上一件事，会接着看"
-      : waited > 0
-        ? `已送达主会话（暂存了 ${waited} 分钟）`
-        : "已送达主会话";
+      : state === "asked"
+        ? "已送达，主会话正等着回答一个提问，这条就是给它的回答"
+        : waited > 0
+          ? `已送达主会话（暂存了 ${waited} 分钟）`
+          : "已送达主会话";
   return `${base}${itemNote(item)}`;
 }
 
 // Types one message into the main session. Returns "sent" | "blocked" |
-// "failed", with the herdr result.
-function typeIntoMain(paneId, item, run) {
+// "failed", with the herdr result. While Codex waits on a question it asked by
+// message (`asked`), herdr turns `agent prompt` away as agent_blocked, and the
+// prompt box takes the message all the same: as a paste, with the Enter after
+// it (typed, Codex takes an Enter that close for a line break and the message
+// stays in the box).
+function typeIntoMain(paneId, item, run, { asked = false } = {}) {
+  if (asked) {
+    const pasted = pasteText(paneId, item.text, run);
+    const result = herdrFailed(pasted) ? pasted : run(["pane", "send-keys", paneId, "enter"]);
+    return { outcome: herdrFailed(result) ? "failed" : "sent", result };
+  }
   const result = run(["agent", "prompt", paneId, item.text]);
   if (isAgentBlockedError(result)) {
     return { outcome: "blocked", result };
@@ -586,14 +663,17 @@ export async function routeToMain(
 // when the main session turned out to be in a dialog after all (herdr answered
 // agent_blocked), which leaves the message to be kept like any other.
 function typeNow(item, verdict, { run, now, log }) {
-  const typed = typeIntoMain(verdict.main.paneId, item, run);
+  const typed = typeIntoMain(verdict.main.paneId, item, run, { asked: verdict.state === "asked" });
   if (typed.outcome === "sent") {
     if (item.channel !== BOARD) {
       rememberPendingAnswer({ id: item.id, paneId: verdict.main.paneId, channel: item.channel, messageId: item.messageId, text: item.text }, now);
     }
-    log(logLine("delivered", item, verdict.main.status || verdict.state));
+    log(logLine("delivered", item, verdict.state === "asked" ? "as the answer to the question it asked" : verdict.main.status || verdict.state));
     return {
-      outcome: { ok: true, delivered: true, paneId: verdict.main.paneId, state: verdict.state },
+      // The board's contract with drover names two reasons for "delivered":
+      // a main session that takes the message while it waits on its own
+      // question is, to the board, one that was ready for it.
+      outcome: { ok: true, delivered: true, paneId: verdict.main.paneId, state: verdict.state === "asked" ? "ready" : verdict.state },
       chat: deliveredNotice(verdict.state, item, now),
       board: `${verdict.state === "working" ? "已送进主会话，它做完手上这件就看" : "已送进主会话"}${itemNote(item)}`,
     };
@@ -637,12 +717,13 @@ function placeInMain(item, { settings, run, now, log, enabled }) {
       board: `前面还有 ${ahead} 条在排队，已排在后面，按顺序送${itemNote(item)}`,
     };
   }
-  if (verdict.state === "ready" || verdict.state === "working") {
+  if (takesMessages(verdict.state)) {
     const answered = typeNow(item, verdict, { run, now, log });
     if (answered) {
       return answered;
     }
     verdict.state = "blocked";
+    verdict.seen = true;
   }
   stash(verdict.state, verdict.state === "absent" ? { absentSince: now } : {});
   log(logLine("stashed", item, verdict.state));
@@ -709,14 +790,16 @@ function drainFirst({ settings, run, now, enabled, log, say }) {
   }
   const rest = items.filter((item) => item !== first);
   const verdict = mainState({ settings, run });
-  if (verdict.state === "ready" || verdict.state === "working") {
-    const typed = typeIntoMain(verdict.main.paneId, first, run);
+  if (takesMessages(verdict.state)) {
+    const typed = typeIntoMain(verdict.main.paneId, first, run, { asked: verdict.state === "asked" });
     if (typed.outcome === "sent") {
       writeInbox(rest);
       if (first.channel !== BOARD) {
         rememberPendingAnswer({ id: first.id, paneId: verdict.main.paneId, channel: first.channel, messageId: first.messageId, text: first.text }, now);
       }
-      log(logLine("delivered", first, `${verdict.main.status || verdict.state}, after waiting`));
+      log(
+        logLine("delivered", first, `${verdict.state === "asked" ? "as the answer to the question it asked" : verdict.main.status || verdict.state}, after waiting`),
+      );
       say(first, deliveredNotice(verdict.state, first, now));
       return { delivered: first.id };
     }
@@ -725,6 +808,7 @@ function drainFirst({ settings, run, now, enabled, log, say }) {
       return { waiting: "herdr" };
     }
     verdict.state = "blocked";
+    verdict.seen = true;
   }
   // The name can be missing for a moment while drover registers the session
   // again; only a gap that outlasts the grace turns the message away.
@@ -852,7 +936,8 @@ export async function clearDraft(paneId, { run = runHerdr, wait = sleep, attempt
 const SEND_REFUSED = {
   unreachable: (verdict) => `${herdrDown(verdict.main).text}，没清草稿也没送`,
   absent: (_verdict, settings) => notFoundText(settings),
-  blocked: (verdict) => `主会话在等确认：${verdict.question || "（确认框）"}。先回那条确认通知，没有清草稿`,
+  blocked: (verdict) =>
+    verdict.seen ? `主会话在等确认：${verdict.question || "（确认框）"}。先回那条确认通知，没有清草稿` : `${UNSEEN_DIALOG}；没有清草稿`,
 };
 
 async function sendCommand({ channel, settings, run, wait, now, log, channelFor }) {
@@ -961,7 +1046,7 @@ export async function routeChatMessage(
     if (hit.status !== "blocked" && isMain(hit.paneId)) {
       return routeToMain(ready, { channel, messageId, settings, run, now, log });
     }
-    return finishDelivery({ ...hit, explicit: true }, ready, { ...deps, run, wait, channel });
+    return finishDelivery({ ...hit, explicit: true }, ready, { ...deps, run, wait, channel, messageId, settings, now, log });
   }
   if (bareToMain(settings)) {
     return routeToMain(ready, { channel, messageId, settings, run, now, log });

@@ -1,0 +1,44 @@
+
+  /init - create an AGENTS.md file with instructions for Codex
+  /status - show current session configuration
+  /permissions - choose what Codex is allowed to do
+  /model - choose what model and reasoning effort to use
+  /review - review any changes and find issues
+
+
+› Call the request_user_input_async tool once, with exactly one question: title "午饭吃什么？", options ["面条", "米
+  饭"]. Do nothing else before the call. After the tool returns, end your turn with the single word WAITING.
+
+
+? 午饭吃什么？
+
+  • 面条
+  • 米饭
+
+• WAITING
+
+  Worked for 1m 7s • 12:40
+
+
+› Call the request_user_input_async tool once, with exactly one question: title "晚饭吃什么？", options ["面条", "米
+  饭"]. Right after the tool returns, without ending your turn, run the shell command: sleep 280 . Wait for that
+  command to finish. If a user message arrives meanwhile, reply with one line ANSWER=<the message> and stop.
+
+
+? 晚饭吃什么？
+
+  • 面条
+  • 米饭
+
+• Working (1m 10s • esc to interrupt)
+
+• Queued follow-up inputs
+
+
+  晚饭吃什么？
+
+  › 1. 面条
+    2. 米饭
+    3. Other
+
+  enter submit   ⌃] skip   ⇧→ main prompt

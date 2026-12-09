@@ -1,0 +1,44 @@
+[0m[2m╭─────────────────────────────────────────────────╮[0m
+[0m[2m│ [0m[1m[38;2;99;168;248m✨ Update available! [0m[1m0.173.0 -> 0.175.0[0m[2m         │[0m
+[0m[2m│ [0mRun [0m[38;2;99;168;248mnpm install -g @openai/codex [0mto update.[0m[2m     │[0m
+[0m[2m│                                                 │[0m
+[0m[2m│ [0mSee full release notes:[0m[2m                         │[0m
+[0m[2m│ [0m[4m[38;2;99;168;248mhttps://github.com/openai/codex/releases/latest[0m[2m │[0m
+[0m[2m╰─────────────────────────────────────────────────╯[0m
+
+
+  [0m[38;2;99;168;248m>_ [0m[1mOpenAI Codex[0m[2m (v0.173.0)[0m
+     [0m[2m/private/tmp/scratch-dir-00000000/work[0m
+
+[0m[2m  To get started, describe a task or try one of these commands:[0m
+
+  /init[0m[2m - create an AGENTS.md file with instructions for Codex[0m
+  /status[0m[2m - show current session configuration[0m
+  /permissions[0m[2m - choose what Codex is allowed to do[0m
+  /model[0m[2m - choose what model and reasoning effort to use[0m
+  /review[0m[2m - review any changes and find issues[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[0m[1m› [0m[2mAsk Codex to do anything[0m
+
+  [0m[38;2;246;226;183mGPT-6.2-Astra xhigh [0m· [0m[38;2;171;223;167m/private/tmp/scratch-dir-00000000/work[0m
+  [0m[1m← [0mfor agents · [0m[1m? [0mfor shortcuts                                    ⚠ [0m[38;2;196;167;103m3 warnings [0m· [0m[1mf2 [0mto view

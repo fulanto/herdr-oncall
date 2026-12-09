@@ -1,0 +1,44 @@
+[0m[2m│                                                 │[0m
+[0m[2m│ [0mSee full release notes:[0m[2m                         │[0m
+[0m[2m│ [0m[4m[38;2;99;168;248mhttps://github.com/openai/codex/releases/latest[0m[2m │[0m
+[0m[2m╰─────────────────────────────────────────────────╯[0m
+ 
+ 
+  [0m[38;2;99;168;248m>_ [0m[1mOpenAI Codex[0m[2m (v0.173.0)[0m
+     [0m[2m/private/tmp/scratch-dir-00000000/work[0m
+ 
+[0m[2m  To get started, describe a task or try one of these commands:[0m
+ 
+  /init[0m[2m - create an AGENTS.md file with instructions for Codex[0m
+  /status[0m[2m - show current session configuration[0m
+  /permissions[0m[2m - choose what Codex is allowed to do[0m
+  /model[0m[2m - choose what model and reasoning effort to use[0m
+  /review[0m[2m - review any changes and find issues[0m
+ 
+[0m[38;2;238;238;238m[48;2;68;68;68m [0m[48;2;68;68;68m                                                                                            [0m
+[0m[1m[2m[38;2;238;238;238m[48;2;68;68;68m› [0m[38;2;238;238;238m[48;2;68;68;68mRun this exact shell command with your shell tool and nothing else; the sandbox is read-[0m[48;2;68;68;68m   [0m
+[0m[38;2;238;238;238m[48;2;68;68;68m [0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68monly[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mso[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mrequest[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mapproval[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mfor[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mit;[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mdo[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mnot[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mexplain:[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68mtouch[0m[48;2;68;68;68m [0m[38;2;238;238;238m[48;2;68;68;68m/private/tmp/scratch-dir-00000000/[0m[48;2;68;68;68m  [0m
+[0m[38;2;238;238;238m[48;2;68;68;68m  work/a1.txt[0m[48;2;68;68;68m                                                                                [0m
+[0m[38;2;238;238;238m[48;2;68;68;68m [0m[48;2;68;68;68m                                                                                            [0m
+ 
+[0m[38;5;1m✗ [0mYou [0m[1mcanceled[0m the request to run [0m[2mtouch /private/tmp/scratch-dir-00000000/work/a1.txt[0m
+ 
+[0m[1m•[0m [0m[1mExited (status 1)[0m [0m[38;2;137;180;250mtouch[0m[38;2;205;214;244m /private/tmp/scratch-dir-00000000/work/a1.txt[0m
+[0m[2m  └ (no output)[0m
+ 
+■ Conversation interrupted - use /feedback if something went wrong
+ 
+[0m[38;2;238;238;238m[48;2;68;68;68m [0m[48;2;68;68;68m                                                                                            [0m
+[0m[1m[2m[38;2;238;238;238m[48;2;68;68;68m› [0m[38;2;238;238;238m[48;2;68;68;68m吧，先别跑这条[0m[48;2;68;68;68m                                                                             [0m
+[0m[38;2;238;238;238m[48;2;68;68;68m [0m[48;2;68;68;68m                                                                                            [0m
+ 
+[0m[2m• [0m好的，已停止，不会运行这条命令。
+ 
+[0m[2m  Worked for 26s • 11:41                                                                     [0m
+ 
+ 
+[0m[1m› [0m吧，先别跑这条
+ 
+  [0m[38;2;246;226;183mGPT-6.2-Astra low[0m · [0m[38;2;171;223;167m/private/tmp/scratch-dir-00000000/work [0m· [0m[38;2;166;227;161mRun this exact shell command[0m
+  [0m[38;2;166;227;161mwith your shell tool and nothi…[0m
+                                                                   ⚠ [0m[38;2;196;167;103m2 warnings [0m· [0m[1mf2 [0mto view

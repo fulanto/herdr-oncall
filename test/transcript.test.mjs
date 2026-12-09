@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  askedPing,
+  askedQuestion,
+  callState,
   capAnswer,
   claudeLastAnswer,
   claudePendingCalls,
   claudeProcessSession,
   claudeSubagentFiles,
   codexLastAnswer,
+  codexAskedCalls,
   codexPendingCalls,
   ensureIntegrations,
   extractAgentSession,
@@ -386,6 +390,141 @@ test("Codex's open calls are this turn's calls with no output", () => {
     { id: "c2", name: "exec_command", input: { cmd: "git push --force", workdir: "/repo", justification: "Publish the fix" } },
   ]);
   assert.deepEqual(codexPendingCalls([...records, output("c2"), codex.complete("pushed")]), []);
+});
+
+// Codex's request_user_input_async, as 0.173.0 writes it (a real session, cut
+// down): the call, its output in the same second, and the answer later as a
+// user message: the expanded question's own reply, or whatever was sent from
+// the prompt box.
+const asked = {
+  call: (id, questions) => ({
+    type: "response_item",
+    payload: { type: "function_call", name: "request_user_input_async", call_id: id, arguments: JSON.stringify({ questions }) },
+  }),
+  accepted: (id) => ({ type: "response_item", payload: { type: "function_call_output", call_id: id, output: '{"accepted":true}' } }),
+  user: (text) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }),
+  reply: (id, item, question, answer) =>
+    asked.user(
+      `<send_user_message_question_reply>\n${JSON.stringify([
+        { answer, question, questionItemId: JSON.stringify(["request_user_input_async", id, item]) },
+      ])}\n</send_user_message_question_reply>`,
+    ),
+  exec: { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "x9", input: 'await tools.exec_command({cmd:"sleep 280"})' } },
+  execOutput: { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "x9", output: "Script running" } },
+};
+const DINNER = [{ title: "晚饭吃什么？", options: ["面条", "米饭"] }];
+const TWO = [
+  { title: "用哪种语言？", options: ["Rust", "Go"] },
+  { title: "用哪个数据库？", options: ["Postgres", "SQLite"] },
+];
+
+test("a question Codex asked by message is open until the user's next message, whatever its output says", () => {
+  const turn = [codex.started, asked.user("ask me about dinner"), asked.call("q1", DINNER), asked.accepted("q1"), asked.exec, asked.execOutput];
+  const open = [{ id: "q1", name: "request_user_input_async", input: { questions: DINNER }, waits: "message" }];
+  assert.deepEqual(codexAskedCalls(turn), open);
+  // It is not one of the calls a dialog on screen can be about.
+  assert.deepEqual(codexPendingCalls(turn), []);
+  // Answered from the folded-out question and answered from the prompt box:
+  // each is a user message, and closes it.
+  assert.deepEqual(codexAskedCalls([...turn, asked.reply("q1", 0, "晚饭吃什么？", "面条")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, asked.user("[飞书] 随便，你定")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, { type: "event_msg", payload: { type: "user_message", message: "随便" } }]), []);
+  // The turn ending does not, nor does its being interrupted: a main session
+  // that asks and ends its turn at once still wants the answer.
+  assert.deepEqual(codexAskedCalls([...turn, codex.complete("WAITING")]), open);
+  assert.deepEqual(codexAskedCalls([...turn, { type: "event_msg", payload: { type: "turn_aborted" } }]), open);
+  // The message that starts the next turn is its answer.
+  assert.deepEqual(codexAskedCalls([...turn, codex.complete("WAITING"), codex.started, asked.user("[飞书] 下午吧")]), []);
+  // Two asked with nothing said in between: the older one first.
+  assert.deepEqual(
+    codexAskedCalls([...turn, asked.call("q2", TWO), asked.accepted("q2")]).map((call) => call.id),
+    ["q1", "q2"],
+  );
+});
+
+test("a question asked by message is never taken for the dialog on screen", () => {
+  // The question is still open when an approval comes up under it, its title
+  // still in the transcript above: the dialog is not about that call.
+  const screen = ["? 晚饭吃什么？", "", "  • 面条", "  • 米饭", "", "  Would you like to run the following command?", "", "  $ sleep 280", "", "› 1. Yes, proceed (y)", "  2. No (esc)"].join("\n");
+  assert.equal(pendingDialog("codex", [codex.started, asked.call("q1", DINNER), asked.accepted("q1"), asked.exec], screen), undefined);
+});
+
+test("the question a Codex pane is waiting on comes from its session, with its choices", async () => {
+  await withHome(async (home) => {
+    const dir = join(home, "sessions", "2026", "12", "09");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "rollout-2026-12-09T12-38-53-01a25918-e457-7881-88b6-d075973359d0.jsonl");
+    const NAME = { title: "你想给仓库起什么名字？" };
+    writeFileSync(path, jsonl([codex.started, asked.user("ask both"), asked.call("q2", [...TWO, NAME]), asked.accepted("q2")]));
+    const run = () => ({ status: 0, stdout: JSON.stringify(session("codex", "id", "01a25918-e457-7881-88b6-d075973359d0")) });
+    const env = { CODEX_HOME: home };
+    const found = askedQuestion("w1:p1", { run, env });
+    assert.deepEqual(found.call, { agent: "codex", file: path, id: "q2", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" });
+    assert.deepEqual(found.questions, [
+      { title: "用哪种语言？", options: ["Rust", "Go"], text: "用哪种语言？\n\n1. Rust\n2. Go" },
+      { title: "用哪个数据库？", options: ["Postgres", "SQLite"], text: "用哪个数据库？\n\n1. Postgres\n2. SQLite" },
+      { title: "你想给仓库起什么名字？", options: [], text: "你想给仓库起什么名字？" },
+    ]);
+    assert.equal(callState(found.call), "open");
+
+    // The turn ends with nothing answered, and the question leaves the screen:
+    // it is still what the pane has asked.
+    appendFileSync(path, jsonl([codex.complete("等你回复")]));
+    assert.equal(askedQuestion("w1:p1", { run, env })?.call.id, "q2", "the turn ended");
+    assert.equal(callState(found.call), "open");
+
+    // Codex writes the answers to one call together, one message per question.
+    appendFileSync(path, jsonl([codex.started, asked.reply("q2", 0, "用哪种语言？", "Rust"), asked.reply("q2", 1, "用哪个数据库？", "都不用")]));
+    assert.equal(askedQuestion("w1:p1", { run, env }), undefined);
+    assert.equal(callState(found.call), "answered");
+    assert.equal(callState({ ...found.call, id: "q-gone" }), "unknown", "a call the record no longer holds");
+
+    // A Claude Code pane has no such call, and a pane with no session nothing to read.
+    assert.equal(askedQuestion("w1:p1", { run: () => ({ status: 0, stdout: JSON.stringify(session("claude", "path", path)) }), env }), undefined);
+    assert.equal(askedQuestion("w1:p1", { run: () => ({ status: 1 }), env }), undefined);
+  });
+});
+
+// The tool's contract is that the reply arrives as a new message. Codex takes
+// the question off the screen when the turn ends, and the real main session
+// ended its turn right after asking in two of six recorded calls: the ping
+// must still take the answer then.
+test("a question asked by message is answered by a user message after it, and by nothing else", async () => {
+  await withHome(async (home) => {
+    const path = join(home, "rollout-q.jsonl");
+    const call = { agent: "codex", file: path, id: "q1", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" };
+    const turn = [codex.started, asked.user("ask me about dinner"), asked.call("q1", DINNER), asked.accepted("q1")];
+    writeFileSync(path, jsonl(turn));
+    assert.equal(callState(call), "open");
+    // The turn going on, ending, being interrupted, and the next one starting
+    // on something that is not a user's message: none of it is an answer.
+    appendFileSync(path, jsonl([asked.exec, asked.execOutput, codex.complete("WAITING")]));
+    assert.equal(callState(call), "open", "the turn ended");
+    assert.equal(codexAskedCalls(readSessionTail(path)).length, 1, "and it is still what the session has asked");
+    appendFileSync(path, jsonl([{ type: "event_msg", payload: { type: "turn_aborted" } }, codex.started]));
+    assert.equal(callState(call), "open");
+    appendFileSync(path, jsonl([asked.user("[飞书] 面条")]));
+    assert.equal(callState(call), "answered");
+
+    // The message the turn began with is before the question, not after it.
+    const fresh = join(home, "rollout-fresh.jsonl");
+    writeFileSync(fresh, jsonl([codex.started, asked.user("ask me"), asked.call("q7", DINNER), asked.accepted("q7")]));
+    assert.equal(callState({ ...call, file: fresh, id: "q7" }), "open");
+    writeFileSync(fresh, jsonl([codex.started, asked.call("q7", DINNER), asked.accepted("q7"), { type: "event_msg", payload: { type: "user_message", message: "米饭" } }]));
+    assert.equal(callState({ ...call, file: fresh, id: "q7" }), "answered");
+  });
+});
+
+test("a question asked by message is pinged with its title and one numbered button per choice", () => {
+  assert.deepEqual(askedPing(TWO, 1), {
+    body: "用哪个数据库？\n\n1. Postgres\n2. SQLite",
+    options: [
+      { key: "1", send: "1", label: "Postgres" },
+      { key: "2", send: "2", label: "SQLite" },
+    ],
+  });
+  // No choices: the title alone, and nothing to press.
+  assert.deepEqual(askedPing([{ title: "你想给仓库起什么名字？", options: [] }]), { body: "你想给仓库起什么名字？", options: [] });
 });
 
 test("the dialog's body is the whole call, and only the call that is on screen", () => {

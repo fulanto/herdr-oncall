@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { dialogFingerprint, roleSettings, textParts } from "../src/lib/index.mjs";
+import { screenFixture } from "./helpers/screens.mjs";
 import {
   ABSENT_GRACE_MS,
   LATE_NOTICE_MS,
@@ -162,6 +163,11 @@ function mainHerdr(state) {
     }
     if (group === "pane" && verb === "get") {
       return { status: 0, stdout: JSON.stringify({ result: { agent: { state: state.main?.agent_status } } }) };
+    }
+    // The session herdr's Codex integration reported for the pane, if any.
+    if (group === "agent" && verb === "get" && state.session) {
+      const session = { agent: "codex", kind: "id", source: "herdr:codex", value: state.session };
+      return { status: 0, stdout: JSON.stringify({ result: { agent: { pane_id: MAIN, agent_session: session } } }) };
     }
     if (group === "pane" && verb === "send-keys") {
       if (args.includes("ctrl+u")) {
@@ -901,3 +907,346 @@ test(
     assert.equal(existsSync(lock), false);
   }),
 );
+
+// ---------------------------------------------------------------------------
+// A Codex main session waiting on a question it asked by message
+// (request_user_input_async). herdr calls the pane blocked for as long as the
+// question has no answer; the screens are captures of Codex 0.173.0 and the
+// session records are in the shape it writes.
+
+const SESSION = "01a25918-e457-7881-88b6-d075973359d0";
+const asks = (title, options) => [
+  { type: "event_msg", payload: { type: "task_started", turn_id: "t" } },
+  { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "ask me" }] } },
+  {
+    type: "response_item",
+    payload: { type: "function_call", name: "request_user_input_async", call_id: "call_1", arguments: JSON.stringify({ questions: [{ title, options }] }) },
+  },
+  { type: "response_item", payload: { type: "function_call_output", call_id: "call_1", output: '{"accepted":true}' } },
+];
+
+// A state dir as withState gives, and a Codex home in it holding the main
+// session's record.
+function withCodexSession(records, body) {
+  return withState(async (dir) => {
+    const previous = process.env.CODEX_HOME;
+    const home = join(dir, "codex-home");
+    const day = join(home, "sessions", "2026", "12", "09");
+    mkdirSync(day, { recursive: true });
+    writeFileSync(join(day, `rollout-2026-12-09T12-38-53-${SESSION}.jsonl`), `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+    process.env.CODEX_HOME = home;
+    try {
+      await body(dir);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.CODEX_HOME;
+      } else {
+        process.env.CODEX_HOME = previous;
+      }
+    }
+  });
+}
+
+// The main session as herdr reports it while the question waits, showing the
+// captured screen `name`.
+function askedCodex(name) {
+  return { main: { agent: "codex", agent_status: "blocked" }, session: SESSION, screen: screenFixture(name), ansi: screenFixture(name, "ansi") };
+}
+
+const typedInto = (herdr) => herdr.calls.filter((args) => /^send-|^prompt$/.test(args[1])).map((args) => args.join(" "));
+const asPaste = (text) => `pane send-text ${MAIN} \x1b[200~${text}\x1b[201~`;
+
+test(
+  "a Codex main session waiting on a question it asked takes the message at once, as the answer",
+  withCodexSession(asks("周末去哪？", ["爬山", "看海"]), async () => {
+    // It used to wait in the inbox until the turn ended, behind "先回那条确认通知"
+    // about a dialog that did not exist.
+    const herdr = mainHerdr(askedCodex("codex-async-collapsed"));
+    const chat = recorder();
+    const outcome = await toMain("去看海，\n顺便把票订了", { channel: chat.channel, messageId: "om_user_1", settings: DROVER, run: herdr.run, now: 1000, log: () => {} });
+    assert.equal(outcome.delivered, true);
+    // herdr turns `agent prompt` away while the question waits: a paste, then Enter.
+    assert.deepEqual(typedInto(herdr), [asPaste("[飞书] 去看海，\n顺便把票订了"), `pane send-keys ${MAIN} enter`]);
+    assert.deepEqual(chat.said, ["已送达，主会话正等着回答一个提问，这条就是给它的回答"]);
+    assert.equal(pendingAnswers(MAIN, 2000)[0].text, "[飞书] 去看海，\n顺便把票订了");
+    assert.deepEqual(readInbox(), []);
+  }),
+);
+
+test(
+  "a message waiting in the inbox goes in the same way once Codex asks",
+  withCodexSession(asks("周末去哪？", ["爬山", "看海"]), async () => {
+    const state = { main: { agent: "codex", agent_status: "working" }, ansi: CODEX_EMPTY };
+    const herdr = mainHerdr(state);
+    const chat = recorder();
+    assert.equal((await toMain("顺便看下 CI", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} })).reason, "codex-busy");
+    Object.assign(state, askedCodex("codex-async-collapsed"));
+    const drained = await drainInbox({ channelFor: () => chat.channel, settings: DROVER, run: herdr.run, now: 6000, enabled: true, log: () => {} });
+    assert.ok(drained.delivered);
+    assert.deepEqual(typedInto(herdr), [asPaste("[飞书] 顺便看下 CI"), `pane send-keys ${MAIN} enter`]);
+    assert.deepEqual(readInbox(), []);
+  }),
+);
+
+test(
+  "the question folded out, or a draft under it, still holds the message",
+  withCodexSession(asks("晚饭吃什么？", ["面条", "米饭"]), async () => {
+    // Folded out, the question stands where the prompt box was: typing would
+    // answer it in place.
+    const open = mainHerdr(askedCodex("codex-async-expanded"));
+    const chat = recorder();
+    const stashed = await toMain("先别推", { channel: chat.channel, settings: DROVER, run: open.run, now: 1000, log: () => {} });
+    assert.equal(stashed.reason, "blocked");
+    // Not "answer its ping first": this message may be the answer to that ping.
+    assert.deepEqual(chat.said, ["主会话的提问「晚饭吃什么？」正在终端上展开着，你这条已暂存，它答完或收起后自动送"]);
+    assert.deepEqual(typedInto(open), []);
+  }),
+);
+
+test(
+  "a draft in the prompt box under the question holds the message as any draft does",
+  withCodexSession(asks("选哪个颜色？", ["红色", "蓝色"]), async () => {
+    const herdr = mainHerdr(askedCodex("codex-async-collapsed-draft"));
+    const chat = recorder();
+    const stashed = await toMain("先别推", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} });
+    assert.equal(stashed.reason, "draft");
+    assert.match(chat.said[0], /^终端输入框里有没发出的内容「1」，你这条已暂存。回 \/send 清空草稿后送入/);
+    assert.deepEqual(typedInto(herdr), []);
+  }),
+);
+
+test(
+  "blocked with no dialog on screen and no question open: the notice names no ping to answer",
+  withCodexSession(
+    [...asks("周末去哪？", ["爬山", "看海"]), { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "看海" }] } }],
+    async () => {
+      // Nothing on screen and nothing asked: the notice must not send the user
+      // looking for a ping that was never sent.
+      const herdr = mainHerdr({ main: { agent: "codex", agent_status: "blocked" }, session: SESSION, screen: screenFixture("codex-form-notes-open"), ansi: CODEX_EMPTY });
+      const chat = recorder();
+      const stashed = await toMain("先别推", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} });
+      assert.equal(stashed.reason, "blocked");
+      assert.deepEqual(chat.said, ["主会话在等确认，但屏幕上没认出是哪个确认框，也没有对应的通知，请回到电脑看一下；你这条已暂存，它不等了自动送"]);
+      assert.deepEqual(typedInto(herdr), []);
+    },
+  ),
+);
+
+test(
+  "the board's click goes in under a waiting question too, and reads as delivered to a ready session",
+  withCodexSession(asks("周末去哪？", ["爬山", "看海"]), async () => {
+    const herdr = mainHerdr(askedCodex("codex-async-collapsed"));
+    assert.deepEqual(await board("收尾：a", herdr), { ok: true, result: "delivered", reason: "ready", notice: "已送进主会话" });
+    assert.deepEqual(typedInto(herdr), [asPaste("[看板] 收尾：a"), `pane send-keys ${MAIN} enter`]);
+  }),
+);
+
+test(
+  "what an unsubmitted answer left in Codex's prompt box is a draft, and /send clears it",
+  withState(async () => {
+    // The turn ended with words still in the question's Other field: Codex
+    // moves them into the prompt box under "> <the question>".
+    const state = { main: { agent: "codex", agent_status: "idle" }, screen: screenFixture("codex-async-residue"), ansi: screenFixture("codex-async-residue", "ansi") };
+    const herdr = mainHerdr(state);
+    const chat = recorder();
+    const stashed = await toMain("先别推", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} });
+    assert.equal(stashed.reason, "draft");
+    assert.match(chat.said[0], /^终端输入框里有没发出的内容「> 订哪天的票？/);
+    assert.deepEqual(typedInto(herdr), []);
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// The card for the main session's question (the hook sends it, see notify.mjs
+// blockedView). Its answer is a message for the main session, and goes the
+// road every chat message for it goes.
+
+const ended = { type: "event_msg", payload: { type: "task_complete", turn_id: "t", last_agent_message: "WAITING" } };
+const userSaid = (text) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+
+// The card as the hook records it, about the session file withCodexSession wrote.
+function mainQuestionCard(dir, questions, extra = {}) {
+  const file = join(dir, "codex-home", "sessions", "2026", "12", "09", `rollout-2026-12-09T12-38-53-${SESSION}.jsonl`);
+  rememberOutbound({
+    messageId: "om_card",
+    paneId: MAIN,
+    status: "blocked",
+    where: "projects · pane 1",
+    title: "主会话在等你确认",
+    options: questions[0].options.map((label, index) => ({ key: String(index + 1), send: String(index + 1), label })),
+    channel: "feishu",
+    text: `主会话在等你确认\n\n${questions[0].title}`,
+    layout: "main",
+    call: { agent: "codex", file, id: "call_1", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" },
+    asked: { item: 0, answers: [], questions },
+    ...extra,
+  });
+}
+
+// What the tapped card was last changed to: its note, and whether it still
+// has its buttons.
+function cardUpdates() {
+  const cards = [];
+  const updateCard = async (_creds, messageId, card) => {
+    const elements = card.body.elements;
+    cards.push({ messageId, note: elements.at(-1).text?.content ?? "", buttons: elements.filter((element) => element.tag === "button").length });
+  };
+  return { cards, updateCard };
+}
+
+const TRIP = [{ title: "周末去哪？", options: ["爬山", "看海"] }];
+
+test(
+  "a tap on the main session's question card after the turn ended goes in as a chat message",
+  withCodexSession([...asks("周末去哪？", ["爬山", "看海"]), ended], async (dir) => {
+    // Codex took the question off the screen with the turn. Nothing answered
+    // it, so the card still does, and the answer is prefixed and remembered
+    // like any message from the chat.
+    mainQuestionCard(dir, TRIP);
+    const herdr = mainHerdr({ main: { agent: "codex", agent_status: "idle" }, session: SESSION, ansi: CODEX_EMPTY });
+    const chat = recorder();
+    const { cards, updateCard } = cardUpdates();
+    const result = await feishu(feishuTap("om_card", "2"), feishuDeps(herdr.run, chat, { updateCard }));
+    assert.equal(result.ok, true);
+    assert.deepEqual(herdr.prompts(), [[MAIN, "[飞书] 看海"]]);
+    assert.deepEqual(cards, [{ messageId: "om_card", note: "2. 看海\n已送达主会话", buttons: 0 }]);
+    assert.equal(pendingAnswers(MAIN)[0].text, "[飞书] 看海");
+    assert.equal(pendingAnswers(MAIN)[0].messageId, "om_card");
+
+    // Tapped again from a stale view: the card was used, and a message followed.
+    assert.equal(readInbox().length, 0);
+  }),
+);
+
+test(
+  "once a message has followed the question, its card says it was dealt with",
+  withCodexSession([...asks("周末去哪？", ["爬山", "看海"]), ended, userSaid("去爬山")], async (dir) => {
+    mainQuestionCard(dir, TRIP);
+    const herdr = mainHerdr({ main: { agent: "codex", agent_status: "idle" }, session: SESSION, ansi: CODEX_EMPTY });
+    const chat = recorder();
+    const { cards, updateCard } = cardUpdates();
+    const result = await feishu(feishuTap("om_card", "2"), feishuDeps(herdr.run, chat, { updateCard }));
+    assert.equal(result.stale, true);
+    assert.deepEqual(typedInto(herdr), []);
+    assert.deepEqual(cards, [{ messageId: "om_card", note: "2. 看海\n这个确认已经处理过了 · projects · pane 1", buttons: 0 }]);
+  }),
+);
+
+test(
+  "while the question waits, a reply quoting its card is pasted as the answer, with the chat's prefix",
+  withCodexSession(asks("周末去哪？", ["爬山", "看海"]), async (dir) => {
+    mainQuestionCard(dir, TRIP);
+    const herdr = mainHerdr(askedCodex("codex-async-collapsed"));
+    const chat = recorder();
+    const result = await feishu(feishuText("都不去，在家写代码", { parent: "om_card" }), feishuDeps(herdr.run, chat));
+    assert.equal(result.ok, true);
+    assert.deepEqual(typedInto(herdr), [asPaste("[飞书] 都不去，在家写代码"), `pane send-keys ${MAIN} enter`]);
+    assert.deepEqual(chat.said, ["已送达，主会话正等着回答一个提问，这条就是给它的回答"]);
+  }),
+);
+
+test(
+  "an answer the main session cannot take yet waits in its inbox, and the card is used up",
+  withCodexSession(asks("选哪个颜色？", ["红色", "蓝色"]), async (dir) => {
+    mainQuestionCard(dir, [{ title: "选哪个颜色？", options: ["红色", "蓝色"] }]);
+    const herdr = mainHerdr(askedCodex("codex-async-collapsed-draft"));
+    const chat = recorder();
+    const { cards, updateCard } = cardUpdates();
+    const result = await feishu(feishuTap("om_card", "2"), feishuDeps(herdr.run, chat, { updateCard }));
+    assert.equal(result.routed.reason, "draft");
+    assert.deepEqual(typedInto(herdr), []);
+    assert.match(cards[0].note, /^2\. 蓝色\n终端输入框里有没发出的内容「1」，你这条已暂存。回 \/send 清空草稿后送入/);
+    assert.equal(readInbox()[0].text, "[飞书] 蓝色");
+  }),
+);
+
+test(
+  "a tap the main session's question cannot take leaves the card its buttons",
+  withCodexSession(asks("周末去哪？", ["爬山", "看海"]), async (dir) => {
+    // An approval came up in front of the question: nothing is typed, the
+    // approval gets a card, and the question's card can be tapped again.
+    mainQuestionCard(dir, TRIP);
+    const state = { main: { agent: "codex", agent_status: "blocked" }, session: SESSION, screen: screenFixture("codex-approval"), ansi: CODEX_EMPTY };
+    const herdr = mainHerdr(state);
+    const chat = recorder();
+    const { cards, updateCard } = cardUpdates();
+    const result = await feishu(feishuTap("om_card", "1"), feishuDeps(herdr.run, chat, { updateCard }));
+    assert.equal(result.refused, "other-dialog");
+    assert.deepEqual(typedInto(herdr), []);
+    assert.equal(cards[0].buttons, 2);
+    assert.match(cards[0].note, /^1\. 爬山\n屏幕上现在是另一个确认框，这条没送；先处理那一个，再回这条 · projects · pane 1\n那个确认框的卡片在下面$/);
+    assert.match(chat.said.at(-1), /^主会话在等你确认\n\n[\s\S]*\$ touch \/private\/tmp\/scratch-dir-00000000\/work\/approve-1\.txt/);
+  }),
+);
+
+test(
+  "words under the card of the main session's command approval refuse it and go in as a chat message",
+  withState(async () => {
+    // Codex's approval has nowhere to type. The words are what to do instead:
+    // a message for the main session once the dialog is gone, so it takes the
+    // road every chat message for it takes and never goes in bare (a leading
+    // `/` or `!` is a command to the prompt box).
+    const approval = screenFixture("codex-approval");
+    const state = { main: { agent: "codex", agent_status: "blocked" }, screen: approval, ansi: screenFixture("codex-box-empty", "ansi") };
+    const herdr = mainHerdr(state);
+    const run = (args) => {
+      const result = herdr.run(args);
+      if (args[1] === "send-keys" && args.includes("esc")) {
+        state.main.agent_status = "idle";
+        state.screen = screenFixture("codex-approval-declined");
+      }
+      return result;
+    };
+    rememberOutbound({
+      messageId: "om_approval",
+      paneId: MAIN,
+      status: "blocked",
+      where: "projects · pane 1",
+      title: "主会话在等你确认",
+      channel: "feishu",
+      layout: "main",
+      fingerprint: dialogFingerprint(approval),
+      options: [{ key: "1", send: "y", label: "Yes, proceed" }],
+    });
+    const chat = recorder();
+    const result = await feishu(feishuText("!ls 先别跑，说明原因", { parent: "om_approval" }), feishuDeps(run, chat));
+    assert.equal(result.declined, true);
+    assert.equal(result.ok, true);
+    assert.deepEqual(typedInto(herdr), [`pane send-keys ${MAIN} esc`, `agent prompt ${MAIN} [飞书] !ls 先别跑，说明原因`]);
+    assert.deepEqual(chat.said, ["已拒绝。已送达主会话"]);
+    assert.equal(pendingAnswers(MAIN)[0].text, "[飞书] !ls 先别跑，说明原因");
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Claude Code's question with checkboxes is a dialog, not a draft.
+
+// herdr calls the pane idle while this form is up. Its cursor line
+// "❯ 1. [ ] 芝士" was read as a draft: the notice offered /send, and /send typed
+// its clearing keys into the form.
+for (const name of ["claude-multiselect", "claude-multiselect-on-submit"]) {
+  test(
+    `Claude Code's checkbox question holds the message as a dialog, and /send types nothing into it (${name})`,
+    withState(async () => {
+      const state = { main: { agent: "claude", agent_status: "idle" }, screen: screenFixture(name), ansi: screenFixture("claude-multiselect", "ansi") };
+      const herdr = mainHerdr(state);
+      const chat = recorder();
+      const stashed = await toMain("先别推", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} });
+      assert.equal(stashed.reason, "blocked");
+      assert.match(chat.said[0], /^主会话在等确认：.+？。先回那条确认通知；你这条已暂存，确认完自动送$/);
+      await feishu(feishuText("/send"), feishuDeps(herdr.run, chat));
+      assert.match(chat.said.at(-1), /先回那条确认通知，没有清草稿$/);
+      assert.deepEqual(typedInto(herdr), []);
+    }),
+  );
+}
+
+test("an empty prompt box is no draft and a typed one is, on the captured screens", () => {
+  assert.equal(inputDraft(screenFixture("codex-box-empty", "ansi")), "");
+  assert.equal(inputDraft(screenFixture("claude-box-suggestion", "ansi")), "");
+  assert.equal(inputDraft(screenFixture("codex-async-collapsed", "ansi")), "");
+  assert.equal(inputDraft(screenFixture("codex-async-two-collapsed", "ansi")), "");
+  assert.ok(inputDraft(screenFixture("codex-box-draft", "ansi")).length > 0);
+  assert.ok(inputDraft(screenFixture("claude-box-draft", "ansi")).length > 0);
+  assert.equal(inputDraft(screenFixture("codex-async-collapsed-draft", "ansi")), "1");
+});

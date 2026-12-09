@@ -121,10 +121,114 @@ export function screenHasOpenMenu(screen) {
   if (region?.optionStart === undefined) {
     return false;
   }
-  const cursor = lines
-    .slice(region.optionStart, region.end)
-    .some((line) => /^\s*[❯›▸]\s*\d{1,2}[.)、]\s+\S/.test(line));
+  // The cursor is on one of the choices, or on the row that sends a list of
+  // checkboxes (`isSubmitRow`), which is where Claude Code leaves it once an
+  // answer was typed.
+  const cursor =
+    lines.slice(region.optionStart, region.end).some((line) => /^\s*[❯›▸]\s*\d{1,2}[.)、]\s+\S/.test(line)) ||
+    lines.some((line, i) => i >= region.end && /^\s*[❯›▸]\s/.test(line) && isSubmitRow(lines, i));
   return cursor && parseBlockedOptions(screen).length >= 2;
+}
+
+// How words get into the dialog on screen. A dialog takes keys, and what a
+// run of typed characters does differs from one dialog to the next: Claude
+// Code's question takes them as its free answer, Codex's question form drops
+// all but the digits (which pick and submit), an approval reads the letters
+// as its shortcuts. So the kind is read off the dialog's own key legend and
+// choices, and each kind has the one way in that was measured on it:
+//
+//   "question"     Claude Code's question (single choice, or a form's tab):
+//                  typed text is the free answer, Enter submits it. With
+//                  `typing`, its free-answer field already has the cursor
+//   "multiselect"  Claude Code's question with checkboxes: typed text is the
+//                  free answer, Enter moves to Submit, a second one submits
+//   "notes"        Codex's request_user_input: a paste on "None of the above"
+//                  (`down` presses from the cursor) is its note
+//   "amend"        Claude Code's permission dialog: Tab on "No" (`down`
+//                  presses from the cursor) turns it into "No, and tell Claude
+//                  what to do differently"
+//   "decline"      an approval whose refusing choice names `key` ("No, and
+//                  tell Codex what to do differently (esc)"): the words are
+//                  the next message, after that key
+//   "unknown"      a dialog none of the above was measured on: nothing may be
+//                  typed into it
+//
+// Undefined when no dialog is on screen.
+export function dialogTextEntry(screen) {
+  if (!screenHasLiveDialog(screen) && !screenHasOpenMenu(screen)) {
+    return undefined;
+  }
+  const lines = screenLines(screen);
+  const region = dialogRegion(lines);
+  const options = parseBlockedOptions(screen);
+  const legend = lines.slice(region.end).join(" ").toLowerCase();
+  const onLast = lastChoiceEntry(lines, region, options);
+  if (/\btab to add notes\b/.test(legend)) {
+    return onLast("notes", /^none of the above$/i);
+  }
+  const refusing = options.find((option) => option.send === "esc" && /^no\b/i.test(option.label));
+  if (refusing) {
+    return { kind: "decline", key: refusing.send };
+  }
+  if (/\btab to amend\b/.test(legend)) {
+    return onLast("amend", /^no$/i);
+  }
+  if (options.length && options.every((option) => isCheckbox(option.label))) {
+    return { kind: "multiselect" };
+  }
+  return questionEntry(legend);
+}
+
+// For a dialog whose words go in from its last choice ("None of the above",
+// "No"): `kind` with the `down` presses that take the cursor there, when the
+// last choice reads as `wording` and the cursor is on one of the choices;
+// "unknown" otherwise, since the presses cannot be counted.
+function lastChoiceEntry(lines, region, options) {
+  const rows = region.optionStart === undefined ? [] : lines.slice(region.optionStart, region.end).filter(isOptionLine);
+  const cursor = rows.findIndex((line) => /^\s*[❯›▸]/.test(line));
+  const down = cursor < 0 || rows.length !== options.length ? undefined : rows.length - 1 - cursor;
+  const last = options.at(-1)?.label ?? "";
+  return (kind, wording) => (down !== undefined && wording.test(last) ? { kind, down } : { kind: "unknown" });
+}
+
+// Claude Code's question, by its legend.
+function questionEntry(legend) {
+  if (/\benter to select\b/.test(legend)) {
+    return { kind: "question" };
+  }
+  // The same question with the cursor on "Type something else" (its number was
+  // pressed, or the card's button for it tapped): the choice is now a text
+  // field, and the legend is the field's. `typing`: a character is text there,
+  // a digit no longer picks a choice.
+  if (/\benter to submit\b/.test(legend) && /\bctrl\+g to edit\b/.test(legend)) {
+    return { kind: "question", typing: true };
+  }
+  return { kind: "unknown" };
+}
+
+// "[ ] 芝士", "[✔] 蘑菇": a choice that is ticked, not picked.
+function isCheckbox(label) {
+  return /^\[.?\]\s/.test(label);
+}
+
+// Is the agent's own prompt box the last thing on this screen? Codex folds a
+// question it asked by message into two lines above the box, and folds it out
+// *in place of* the box: the same pane, the same status, and typing lands in
+// the question instead. The box is the bottom-most line that opens with the
+// prompt marker at the left edge, with none of the agent's own output below
+// it; a choice under the folded-out question is indented, and the turn the
+// user sent earlier has the agent's lines under it.
+export function promptBoxAtBottom(screen) {
+  const lines = screenLines(screen);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (isTurnStart(lines[i])) {
+      return false;
+    }
+    if (/^[❯›](?:\s|$)/.test(lines[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // The dialog as the terminal drew it: where the content being approved starts,
@@ -615,8 +719,11 @@ function isKeyTipLine(text) {
 // Both must also sit no deeper than the last choice's number. Footers are
 // drawn at the dialog's margin; a choice's description and a wrapped label hang
 // deeper, and must stay content however much they read like a hint.
+//
+// And one row that is the dialog's own but not a choice: the "Submit" under a
+// list of checkboxes (`isSubmitRow`).
 function isFooterAt(lines, i) {
-  if (isChromeLine(lines[i])) {
+  if (isChromeLine(lines[i]) || isSubmitRow(lines, i)) {
     return true;
   }
   if (!atFooterColumn(lines, i)) {
@@ -625,6 +732,12 @@ function isFooterAt(lines, i) {
   if (isKeyTipLine(lines[i].trim()) && inFooterBlock(lines, i)) {
     return true;
   }
+  return isCutHintTail(lines, i);
+}
+
+// The few words a hint left on the next line when the terminal cut it
+// mid-sentence: right under a footer line that ends on "to", "or" or "and".
+function isCutHintTail(lines, i) {
   const above = lines[i - 1];
   return (
     above !== undefined &&
@@ -633,6 +746,28 @@ function isFooterAt(lines, i) {
     /^\S+(?:\s+\S+){0,2}$/.test(lines[i].trim()) &&
     isFooterAt(lines, i - 1)
   );
+}
+
+// Claude Code's question with several answers allowed draws its choices as
+// checkboxes and, under the last of them, a row with no number that sends the
+// form: "Submit", at the column the checkboxes are in, with the cursor in the
+// margin when it is on it ("  ❯    Submit"). It is the last line of the
+// dialog and not one of its choices. Read as content below the choices, it
+// left the whole form unseen: no live dialog, no open menu, and the cursor
+// line "❯ 1. [ ] 芝士" taken for a draft in the prompt box.
+function isSubmitRow(lines, i) {
+  const column = lines[i].search(/[^\s❯›▸]/);
+  for (let j = i - 1; j >= 0; j--) {
+    const box = /^(\s*[❯›▸>]?\s*\d{1,2}[.)、]\s+)\[.?\]\s/.exec(lines[j]);
+    if (box) {
+      return box[1].length === column;
+    }
+    // What the last choice says can run on under it, deeper than the boxes.
+    if (isBlank(lines[j]) || indentOf(lines[j]) <= column) {
+      return false;
+    }
+  }
+  return false;
 }
 
 // No deeper than the number of the nearest choice above, if there is one.
@@ -687,12 +822,29 @@ function capSnippet(text) {
   return slice.trim();
 }
 
-function cleanOptionLine(raw) {
+// An option line without its border and selection marker, spacing kept: the
+// gap between two columns is still in it.
+function optionLineText(raw) {
   return stripAnsi(raw)
     .replace(/[\u2500-\u257F]/g, " ")
     .replace(/^[^\w\d(]*?(?=\d{1,2}[.)、])/, "")
-    .replace(/\s+/g, " ")
-    .trim();
+    .trimEnd();
+}
+
+function cleanOptionLine(raw) {
+  return optionLineText(raw).replace(/\s+/g, " ").trim();
+}
+
+// A choice list set in two columns puts each description beside its label,
+// after a gap: Codex's request_user_input draws "1. Postgres           Use
+// Postgres." and "3. None of the above  Optionally, add details in notes
+// (tab)". The label column is the choice, and a key named after the gap is
+// not the key of that choice: "(tab)" there opens the notes of whichever
+// choice is highlighted. Returns the label column, or undefined for a line
+// with one column.
+function labelColumn(raw) {
+  const columns = optionLineText(raw).match(/^(\d{1,2}[.)、]\s+\S.*?)\s{2,}\S/);
+  return columns ? columns[1].replace(/\s+/g, " ") : undefined;
 }
 
 // Put an option back together after the terminal wrapped it. A long choice is
@@ -729,9 +881,12 @@ function joinWrappedOptions(lines, width) {
       continue;
     }
     if (/^\d{1,2}[.)、]\s+\S/.test(line)) {
-      rows.push({ label: line, text: line });
+      // A description beside the label has begun on this very line, so what
+      // hangs under it is description too.
+      const label = labelColumn(raw);
+      rows.push({ label: label ?? line, text: line });
       previous = raw;
-      wrapping = true;
+      wrapping = !label;
       continue;
     }
     if (!rows.length) {
@@ -866,8 +1021,16 @@ function readOptions(screen) {
 // alike. A hook-authoritative block has no menu drawn at all, so the y/n
 // fallback above would happily put buttons on an agent that is waiting for free
 // text — and a tap would send a keystroke it never asked for.
+//
+// Checkboxes get none either: a digit ticks one and answers nothing, so its
+// button would report "sent" on a question that is still waiting. The answer
+// to such a question goes in as words (`dialogTextEntry`, "multiselect").
 export function dialogChoices(screen, { hookAuthoritative = false } = {}) {
-  return hookAuthoritative ? [] : parseBlockedOptions(screen);
+  if (hookAuthoritative) {
+    return [];
+  }
+  const options = parseBlockedOptions(screen);
+  return options.every((option) => isCheckbox(option.label)) ? [] : options;
 }
 
 // A trailing parenthetical is a keystroke only when it names one. The old

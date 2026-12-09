@@ -168,6 +168,16 @@ test("a card puts each choice on a button that sends its key, and a note replace
     "blocked · Claude\nrepo · main\n\nDo you want to proceed?",
     "and no hint about pressing them",
   );
+
+  // A tap that was not typed anywhere did not use the card up: its buttons
+  // stay, with what happened under them.
+  const kept = feishuCard({ text, options, note: "1. Yes\n屏幕上现在是另一个确认框，这条没送", keep: true });
+  assert.deepEqual(
+    kept.body.elements.map((element) => element.tag),
+    ["div", "button", "button", "div"],
+  );
+  assert.equal(kept.body.elements.at(-1).text.content, "1. Yes\n屏幕上现在是另一个确认框，这条没送");
+  assert.equal(kept.body.elements[1].behaviors[0].value.send, "1");
 });
 
 test("CHANNEL picks among paired channels, telegram when unset", () => {

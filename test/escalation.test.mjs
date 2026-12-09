@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { dialogFingerprint, roleSettings, screenHasLiveDialog } from "../src/lib/index.mjs";
-import { armEscalation, checkEscalations, readEscalations } from "../src/inbound/escalation.mjs";
+import { armEscalation, checkEscalations, escalationPanel, readEscalations } from "../src/inbound/escalation.mjs";
+import { screenFixture } from "./helpers/screens.mjs";
 
 const DROVER = roleSettings({
   MAIN_AGENT_NAME: "drover",
@@ -280,5 +281,281 @@ test(
     const unknown = world({ screens: { "w7W:p1": QUOTED }, status: undefined });
     assert.deepEqual(await unknown.pass(t0 + 10 * MINUTE), [{ paneId: "w7W:p1", outcome: "pinged" }]);
     assert.equal(readEscalations()["w7W:p1"].startedAt, t0);
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// A worker's question asked by message (Codex's request_user_input_async)
+// draws no dialog: the screen is a capture of it folded up, and what is asked
+// comes from the session.
+
+const ASKED_CALL = { agent: "codex", file: "/nowhere.jsonl", id: "call_q1", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" };
+const QUESTION = { call: ASKED_CALL, questions: [{ title: "周末去哪？", options: ["爬山", "看海"], text: "周末去哪？\n\n1. 爬山\n2. 看海" }] };
+
+function armAsked(now, call = ASKED_CALL) {
+  return armEscalation({ paneId: "w7Q:p1", role: "worker", name: "cx-ask", kind: "codex", where: "repo · cx-ask", fingerprint: undefined, call, thresholdSec: 600 }, now);
+}
+
+test(
+  "a worker's question asked by message escalates with its title and choices, and a reply knows which question it answers",
+  withState(async () => {
+    const t0 = 9_000_000;
+    armAsked(t0);
+    // The same question reported again keeps its clock; another one starts over.
+    assert.equal(armAsked(t0 + MINUTE).kept, true);
+    assert.equal(armAsked(t0 + MINUTE, { ...ASKED_CALL, id: "call_q0" }).kept, false);
+    armAsked(t0);
+    const w = world({ screens: { "w7Q:p1": screenFixture("codex-async-collapsed") } });
+    const asked = () => QUESTION;
+    assert.deepEqual(await w.pass(t0 + 9 * MINUTE, { asked }), [{ paneId: "w7Q:p1", outcome: "waiting" }]);
+    assert.deepEqual(await w.pass(t0 + 10 * MINUTE, { asked }), [{ paneId: "w7Q:p1", outcome: "pinged" }]);
+    const [ping] = w.pinged;
+    assert.match(ping.text, /^升级 · worker cx-ask 卡在确认框 10 分钟\nrepo · cx-ask\n[^\n]*\n\n周末去哪？\n\n1\. 爬山\n2\. 看海/);
+    assert.deepEqual(ping.options, [
+      { key: "1", send: "1", label: "爬山" },
+      { key: "2", send: "2", label: "看海" },
+    ]);
+    assert.equal(ping.fingerprint, undefined);
+    assert.equal(ping.call.id, "call_q1");
+    assert.deepEqual(ping.asked, { item: 0, answers: [], questions: [{ title: "周末去哪？", options: ["爬山", "看海"] }] });
+    assert.deepEqual(await w.pass(t0 + 11 * MINUTE, { asked }), [{ paneId: "w7Q:p1", outcome: "already" }]);
+  }),
+);
+
+test(
+  "a question that got its answer is cleared, and the next one asked starts its own clock",
+  withState(async () => {
+    const t0 = 9_500_000;
+    armAsked(t0);
+    const w = world({ screens: { "w7Q:p1": screenFixture("codex-async-collapsed") } });
+    // Another call is what the session has open now.
+    const next = { ...QUESTION, call: { ...ASKED_CALL, id: "call_q2" } };
+    assert.deepEqual(await w.pass(t0 + 11 * MINUTE, { asked: () => next }), [{ paneId: "w7Q:p1", outcome: "reset" }]);
+    assert.equal(readEscalations()["w7Q:p1"].call.id, "call_q2");
+    assert.equal(readEscalations()["w7Q:p1"].startedAt, t0 + 11 * MINUTE);
+    // Nothing is asked any more, though herdr has not caught up yet.
+    assert.deepEqual(await w.pass(t0 + 12 * MINUTE, { asked: () => undefined }), [{ paneId: "w7Q:p1", outcome: "cleared" }]);
+    assert.ok(w.lines.includes("escalation cleared · worker · cx-ask · repo · cx-ask · question answered"));
+    assert.equal(w.pinged.length, 0);
+  }),
+);
+
+// A turn that asks and ends at once: herdr says done, Codex has taken the
+// question off the screen, and nobody has answered it.
+test(
+  "a question asked by message outlives its turn: it stays armed and comes due, until a message answers it",
+  withState(async () => {
+    const t0 = 9_700_000;
+    const ended = ["• 问题已经发出，等你回复。", "", "› ", "", "  gpt-5.1 high · ~/repo"].join("\n");
+    armAsked(t0);
+    const w = world({ screens: { "w7Q:p1": ended }, status: "done" });
+    const asked = () => QUESTION;
+    assert.deepEqual(await w.pass(t0 + 9 * MINUTE, { asked }), [{ paneId: "w7Q:p1", outcome: "waiting" }]);
+    assert.equal(readEscalations()["w7Q:p1"].startedAt, t0, "the clock did not start over");
+    assert.deepEqual(await w.pass(t0 + 10 * MINUTE, { asked }), [{ paneId: "w7Q:p1", outcome: "pinged" }]);
+    assert.match(w.pinged[0].text, /周末去哪？\n\n1\. 爬山\n2\. 看海/);
+    assert.equal(w.pinged[0].call.id, "call_q1");
+    // Its answer arrived as the message that started the next turn.
+    assert.deepEqual(await w.pass(t0 + 11 * MINUTE, { asked: () => undefined }), [{ paneId: "w7Q:p1", outcome: "cleared" }]);
+    assert.ok(w.lines.includes("escalation cleared · worker · cx-ask · repo · cx-ask · question answered"));
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// The escalation's desktop panel (no phone paired), with nobody at it: `clicks`
+// is what each showing of the panel hands back, `delivered` what deliverReply
+// makes of each answer. Returns what was shown, what was delivered, the log.
+
+async function panelWith(shown, clicks, delivered, extra = {}) {
+  const opened = [];
+  const sent = [];
+  const lines = [];
+  const outcome = await escalationPanel(shown, {
+    show: async (args) => {
+      opened.push(args);
+      return clicks[opened.length - 1] ?? { kind: "timeout" };
+    },
+    deliver: async (paneId, text, status, options) => {
+      sent.push({ paneId, text, status, options });
+      return delivered[sent.length - 1];
+    },
+    log: (line) => lines.push(line),
+    error: (line) => lines.push(`error: ${line}`),
+    ...extra,
+  });
+  return { outcome, opened, sent, lines };
+}
+
+// What a pass hands the panel for a worker's dialog that is due.
+async function duePanel(screen, t0, extra = {}) {
+  arm("w7M:p1", "worker", "api-e2e", screen, t0);
+  const w = world({ screens: { "w7M:p1": screen } });
+  assert.deepEqual(await w.pass(t0 + 10 * MINUTE, { channels: [], panelReady: true, ...extra }), [{ paneId: "w7M:p1", outcome: "panel" }]);
+  return w.panels[0];
+}
+
+const LABEL = "worker · api-e2e · repo · api-e2e";
+const OK = { status: 0, stdout: "" };
+
+test(
+  "the escalation's panel: a button presses its choice with the dialog's fingerprint to check it against",
+  withState(async () => {
+    const shown = await duePanel(DIALOG, 11_000_000);
+    const { opened, sent, lines } = await panelWith(shown, [{ kind: "button", index: 2 }], [OK]);
+    assert.equal(opened.length, 1);
+    assert.match(opened[0].title, /^升级 · worker api-e2e 卡在确认框 10 分钟$/);
+    assert.equal(opened[0].where, "repo · api-e2e");
+    assert.match(opened[0].body, /^这类弹框平时由[^\n]+\n\npodman machine list\n\n/);
+    assert.equal(opened[0].kind, "blocked");
+    assert.equal(opened[0].focus, "click");
+    assert.deepEqual(sent, [{ paneId: "w7M:p1", text: "3", status: "blocked", options: { fingerprint: dialogFingerprint(DIALOG), call: undefined, asked: undefined, run: shown.run } }]);
+    assert.deepEqual(lines, [`escalation panel sent · ${LABEL}`]);
+  }),
+);
+
+test(
+  "the escalation's panel: words the dialog cannot take bring it back with the reason and its buttons",
+  withState(async () => {
+    const shown = await duePanel(DIALOG, 11_100_000);
+    const refused = { status: 1, refused: "dialog", stderr: "this dialog takes its buttons, not typed words" };
+    const { opened, sent, lines } = await panelWith(shown, [{ kind: "text", text: "先别动" }, { kind: "button", index: 0 }], [refused, OK]);
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1].body, `${opened[0].body}\n\n这个确认框不能用文字回答，请点按钮`);
+    assert.deepEqual(opened[1].options, opened[0].options);
+    assert.equal(opened[1].title, opened[0].title);
+    assert.deepEqual(sent.map((item) => item.text), ["先别动", "1"]);
+    assert.equal(sent[1].options.fingerprint, dialogFingerprint(DIALOG));
+    assert.deepEqual(lines, [
+      `escalation panel not sent · ${LABEL} · the dialog on screen takes its buttons, not typed words`,
+      `escalation panel follows on · ${LABEL} · the same dialog, its answer was not typed`,
+      `escalation panel sent · ${LABEL}`,
+    ]);
+
+    // Refused again and again, it says why once each time and stops coming back.
+    const stubborn = await panelWith(shown, Array(9).fill({ kind: "text", text: "先别动" }), Array(9).fill(refused));
+    assert.equal(stubborn.opened.length, 6, "shown, and back five times");
+    assert.equal(stubborn.opened[5].body, opened[1].body, "the reason is under the question once, not once per refusal");
+    assert.equal(stubborn.lines.at(-1), `escalation panel not sent · ${LABEL} · the dialog on screen takes its buttons, not typed words`);
+  }),
+);
+
+test(
+  "the escalation's panel: a click that did not land reopens it on the dialog that is up now",
+  withState(async () => {
+    const shown = await duePanel(DIALOG, 11_200_000);
+    const changed = { status: 1, stale: true, reason: "changed", screen: NEXT_DIALOG, stderr: "dialog changed since this ping" };
+    const { opened, sent, lines } = await panelWith(shown, [{ kind: "button", index: 0 }, { kind: "button", index: 1 }], [changed, OK]);
+    assert.equal(opened.length, 2);
+    assert.equal(opened[1].title, opened[0].title);
+    assert.match(opened[1].body, /^这类弹框平时由[^\n]+\n\n[\s\S]*podman machine start/);
+    assert.equal(opened[1].options.length, 3);
+    assert.equal(sent[1].options.fingerprint, dialogFingerprint(NEXT_DIALOG));
+    assert.equal(sent[1].text, "2");
+    assert.deepEqual(lines, [
+      `escalation panel not sent · ${LABEL} · the dialog changed`,
+      `escalation panel follows on · ${LABEL} · showing the dialog that is up now`,
+      `escalation panel sent · ${LABEL}`,
+    ]);
+
+    // Answered by someone else in the meantime: nothing to reopen on.
+    const gone = await panelWith(shown, [{ kind: "button", index: 0 }], [{ status: 1, stale: true, reason: "gone", screen: ANSWERED }]);
+    assert.equal(gone.opened.length, 1);
+    assert.deepEqual(gone.lines, [
+      `escalation panel not sent · ${LABEL} · the dialog was already answered`,
+      `escalation panel closed · ${LABEL} · nothing left to answer`,
+    ]);
+  }),
+);
+
+test(
+  "the escalation's panel: a refused approval, keys herdr would not take, and a panel nobody answered each say so",
+  withState(async () => {
+    const shown = await duePanel(DIALOG, 11_300_000);
+    const declined = await panelWith(shown, [{ kind: "text", text: "换个办法" }], [{ ...OK, declined: true }]);
+    assert.equal(declined.opened.length, 1);
+    assert.deepEqual(declined.lines, [`escalation panel declined · ${LABEL} · the words went in as what to do instead`]);
+
+    const lost = await panelWith(shown, [{ kind: "text", text: "换个办法" }], [{ status: 1, declined: true, stderr: "the pane is still waiting on something, so the words were not sent" }]);
+    assert.deepEqual(lost.lines, [`escalation panel declined · ${LABEL} · the words did not go in: the pane is still waiting on something, so the words were not sent`]);
+
+    const failed = await panelWith(shown, [{ kind: "button", index: 0 }], [{ status: 1, stderr: "pane is gone" }]);
+    assert.deepEqual(failed.lines, [`error: escalation panel delivery failed · ${LABEL}: pane is gone`]);
+
+    const closed = await panelWith(shown, [{ kind: "resolved", reason: "moved-on" }], []);
+    assert.equal(closed.sent.length, 0);
+    assert.deepEqual(closed.lines, [`escalation panel closed · ${LABEL} · moved-on`]);
+    const timedOut = await panelWith(shown, [], []);
+    assert.deepEqual(timedOut.lines, [`escalation panel closed · ${LABEL} · timeout`]);
+  }),
+);
+
+test(
+  "the escalation's panel closes when its dialog has left the screen twice in a row, not on a blank read",
+  withState(async () => {
+    const t0 = 11_400_000;
+    arm("w7M:p1", "worker", "api-e2e", DIALOG, t0);
+    const screens = { "w7M:p1": DIALOG };
+    const w = world({ screens });
+    await w.pass(t0 + 10 * MINUTE, { channels: [], panelReady: true });
+    const { opened } = await panelWith(w.panels[0], [], []);
+    const { until } = opened[0];
+    assert.equal(until(), false, "the dialog is up");
+    screens["w7M:p1"] = ANSWERED;
+    assert.equal(until(), false, "one read without it is not a verdict");
+    screens["w7M:p1"] = "";
+    assert.equal(until(), false, "a blank read counts as neither");
+    screens["w7M:p1"] = DIALOG;
+    assert.equal(until(), false, "and seeing it again starts the count over");
+    screens["w7M:p1"] = ANSWERED;
+    assert.equal(until(), false);
+    assert.equal(until(), "moved-on");
+  }),
+);
+
+test(
+  "the escalation's panel for a question asked by message: its questions one after another, up until a message answers it",
+  withState(async () => {
+    const t0 = 11_500_000;
+    const two = {
+      call: ASKED_CALL,
+      questions: [
+        { title: "用哪种语言？", options: ["Rust", "Go"], text: "用哪种语言？\n\n1. Rust\n2. Go" },
+        { title: "用哪个数据库？", options: [], text: "用哪个数据库？" },
+      ],
+    };
+    const questions = two.questions.map(({ title, options }) => ({ title, options }));
+    armAsked(t0);
+    // The turn has ended: the question is off the screen and still unanswered.
+    const ended = ["• 问题已经发出，等你回复。", "", "› ", "", "  gpt-5.1 high · ~/repo"].join("\n");
+    const w = world({ screens: { "w7Q:p1": ended }, status: "done" });
+    assert.deepEqual(await w.pass(t0 + 10 * MINUTE, { asked: () => two, channels: [], panelReady: true }), [{ paneId: "w7Q:p1", outcome: "panel" }]);
+    const shown = w.panels[0];
+    const more = { item: 1, answers: ["Go"], questions };
+    let answered = "open";
+    const { opened, sent, lines } = await panelWith(shown, [{ kind: "button", index: 1 }, { kind: "text", text: "SQLite 就行" }], [{ ...OK, more }, OK], { state: () => answered });
+    assert.equal(opened.length, 2);
+    assert.match(opened[0].body, /\n\n用哪种语言？\n\n1\. Rust\n2\. Go/);
+    assert.match(opened[1].body, /^这类弹框平时由[^\n]+\n\n用哪个数据库？$/);
+    assert.deepEqual(opened[1].options, [], "a question with no choices takes typed words only");
+    assert.equal(opened[1].callId, "call_q1");
+    assert.deepEqual(sent[0].options.asked, { item: 0, answers: [], questions });
+    assert.equal(sent[0].options.call.id, "call_q1");
+    assert.equal(sent[0].text, "2");
+    assert.deepEqual(sent[1].options.asked, more);
+    assert.equal(sent[1].text, "SQLite 就行");
+    const label = "worker · cx-ask · repo · cx-ask";
+    assert.deepEqual(lines, [
+      `escalation panel noted · ${label} · question 1 of 2 has its answer`,
+      `escalation panel follows on · ${label} · question 2 of 2`,
+      `escalation panel sent · ${label}`,
+    ]);
+    // No dialog was ever on screen: the panel stays for as long as the session
+    // says no message has followed the question, and goes once one has.
+    const { until } = opened[0];
+    assert.equal(until(), false);
+    assert.equal(until(), false);
+    answered = "answered";
+    assert.equal(until(), false);
+    assert.equal(until(), "moved-on");
   }),
 );

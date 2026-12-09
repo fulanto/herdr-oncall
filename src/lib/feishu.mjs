@@ -237,11 +237,12 @@ export const FEISHU_HINT = "tap a button, or quote this card to type an answer";
 // choice. Plain text throughout, like every other message this plugin sends.
 // `note` replaces the buttons once one was pressed, so the card says what
 // happened and cannot be pressed a second time; the hint about pressing goes
-// with them.
-export function feishuCard({ text, options = [], note }) {
+// with them. `keep` leaves the buttons under the note: the tap was not typed
+// anywhere, and the card can still be used.
+export function feishuCard({ text, options = [], note, keep = false }) {
   const full = String(text ?? "");
   const body = full.endsWith(BLOCKED_HINT) ? full.slice(0, -BLOCKED_HINT.length).trimEnd() : full;
-  const pressable = options.length > 0 && !note;
+  const pressable = options.length > 0 && (!note || keep);
   const elements = [plainDiv(pressable ? `${body}\n\n${FEISHU_HINT}` : body)];
   panelLabels(pressable ? options : []).forEach((label, index) => {
     const option = options[index];

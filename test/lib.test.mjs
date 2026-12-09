@@ -13,6 +13,7 @@ import {
   dialogChoices,
   dialogFingerprint,
   dialogQuestion,
+  dialogTextEntry,
   doneSnippet,
   extractAgentStatus,
   extractDetectionSkipped,
@@ -23,12 +24,14 @@ import {
   notifyStatuses,
   optionKeyboard,
   parseBlockedOptions,
+  promptBoxAtBottom,
   readScreenSettled,
   screenHasLiveDialog,
   screenHasOpenMenu,
   seedConfigEnv,
   shouldNotify,
 } from "../src/lib/index.mjs";
+import { screenFixture } from "./helpers/screens.mjs";
 
 test("default notify list is blocked and done", () => {
   assert.deepEqual(notifyStatuses(undefined), ["blocked", "done"]);
@@ -307,6 +310,95 @@ Press enter to confirm or esc to cancel`;
     yn.map((item) => item.send),
     ["y", "n"],
   );
+});
+
+// Codex's request_user_input form sets its choices in two columns, the label
+// and then its description, and ends the last description on the key that
+// opens the notes of whichever choice is highlighted: "3. None of the above
+// Optionally, add details in notes (tab)". Read off the end of the whole line,
+// that "(tab)" became the key of the third button. A tap on it sent tab: the
+// form did not submit, it opened the notes of choice 1 and stayed there, and
+// every later message for that session waited behind it.
+test("a key named in a choice's description is not that choice's key", () => {
+  assert.deepEqual(parseBlockedOptions(screenFixture("codex-form-2q")), [
+    { key: "1", send: "1", label: "Postgres" },
+    { key: "2", send: "2", label: "SQLite" },
+    { key: "3", send: "3", label: "None of the above" },
+  ]);
+});
+
+test("Codex's approval keeps the keys it names beside its own choices", () => {
+  const options = parseBlockedOptions(screenFixture("codex-approval"));
+  assert.deepEqual(
+    options.map((item) => item.send),
+    ["y", "p", "esc"],
+  );
+  assert.equal(options[0].label, "Yes, proceed");
+  assert.equal(options[2].label, "No, and tell Codex what to do differently");
+});
+
+// Claude Code's question with checkboxes ends its list on a row with no number,
+// "Submit", in the column of the checkboxes. Read as content under the list, it
+// made the form a dialog merely quoted: no ping, and with herdr calling the
+// pane idle its cursor line "❯ 1. [ ] 芝士" was taken for a draft in the prompt
+// box. Once an answer is typed the cursor sits on that row, on no choice at all.
+test("Claude Code's checkbox question is a dialog waiting, cursor on a choice or on Submit", () => {
+  for (const [name, question] of [
+    ["claude-multiselect", "披萨加什么配料？"],
+    ["claude-multiselect-on-submit", "午饭加哪些配料？"],
+  ]) {
+    const screen = screenFixture(name);
+    assert.equal(screenHasLiveDialog(screen), true, name);
+    assert.equal(screenHasOpenMenu(screen), true, name);
+    assert.equal(dialogQuestion(screen), question, name);
+    assert.equal(parseBlockedOptions(screen).length, 4, name);
+  }
+  assert.deepEqual(
+    parseBlockedOptions(screenFixture("claude-multiselect")).map((item) => item.label),
+    ["[ ] 芝士", "[ ] 蘑菇", "[ ] 培根", "[ ] Type something else"],
+  );
+});
+
+// A digit on a checkbox ticks it and answers nothing, so a button for it would
+// report "sent" on a question that is still waiting.
+test("a checkbox question gets no buttons", () => {
+  assert.deepEqual(dialogChoices(screenFixture("claude-multiselect")), []);
+  assert.deepEqual(dialogChoices(screenFixture("claude-multiselect-on-submit")), []);
+  // Choices that are picked keep theirs.
+  assert.equal(dialogChoices(screenFixture("claude-ask-single")).length, 4);
+  assert.equal(dialogChoices(screenFixture("codex-form-2q")).length, 3);
+});
+
+// How words get into a dialog is read off the dialog: its key legend and its
+// choices. Every screen here is a capture.
+test("each dialog on screen says how words get into it, and one nobody measured says unknown", () => {
+  const entry = (name) => dialogTextEntry(screenFixture(name));
+  assert.deepEqual(entry("claude-ask-single"), { kind: "question" });
+  assert.deepEqual(entry("claude-ask-form-q1"), { kind: "question" });
+  // The cursor went to "Type something else": the legend is its text field's.
+  assert.deepEqual(entry("claude-ask-single-typing"), { kind: "question", typing: true });
+  assert.deepEqual(entry("claude-multiselect"), { kind: "multiselect" });
+  assert.deepEqual(entry("claude-multiselect-on-submit"), { kind: "multiselect" });
+  // "No" is three rows under the cursor, "None of the above" two.
+  assert.deepEqual(entry("claude-bash-permission"), { kind: "amend", down: 3 });
+  assert.deepEqual(entry("codex-form-2q"), { kind: "notes", down: 2 });
+  assert.deepEqual(entry("codex-approval"), { kind: "decline", key: "esc" });
+  // Tab was already pressed on "No": the dialog is in a state of its own.
+  assert.deepEqual(entry("claude-permission-amending"), { kind: "unknown" });
+  assert.deepEqual(dialogTextEntry("Allow network? [y/n]"), { kind: "unknown" });
+  // No dialog on screen at all.
+  for (const name of ["codex-async-collapsed", "codex-async-expanded", "codex-form-notes-open", "codex-startup-menu", "codex-approval-declined"]) {
+    assert.equal(entry(name), undefined, name);
+  }
+});
+
+// Codex folds a question it asked by message out in place of its prompt box.
+test("the prompt box is the last thing on screen while Codex's question is folded, not once it is folded out", () => {
+  assert.equal(promptBoxAtBottom(screenFixture("codex-async-collapsed")), true);
+  assert.equal(promptBoxAtBottom(screenFixture("codex-async-two-collapsed")), true);
+  assert.equal(promptBoxAtBottom(screenFixture("codex-async-collapsed-draft")), true);
+  assert.equal(promptBoxAtBottom(screenFixture("codex-async-expanded")), false);
+  assert.equal(promptBoxAtBottom(screenFixture("codex-async-expanded-free")), false);
 });
 
 // Codex sets its key hints as "<key> to <what it does>" items joined by " | ",
@@ -1017,6 +1109,22 @@ test("decideBlockedReal trusts herdr only when a hook owns detection", () => {
   assert.equal(decideBlockedReal({ screenLive: false, detectionSkipped: false, stillBlocked: true }), false);
   // Older herdr has no such field, and undefined must not read as true.
   assert.equal(decideBlockedReal({ screenLive: false, detectionSkipped: undefined, stillBlocked: true }), false);
+});
+
+// Codex's request_user_input_async draws no dialog. Every blocked event for it
+// ended as "blocked but no dialog on screen", and nobody was told the agent
+// had asked something.
+test("a question asked by message is a real block for as long as its session says it waits", () => {
+  assert.equal(decideBlockedReal({ screenLive: false, detectionSkipped: false, stillBlocked: true, asked: true }), "asked");
+  // herdr's status is no witness: the turn ended, herdr says done, the
+  // question is off the screen and nobody has answered it.
+  assert.equal(decideBlockedReal({ screenLive: false, detectionSkipped: false, stillBlocked: false, asked: true }), "asked");
+  assert.equal(decideBlockedReal({ screenLive: false, detectionSkipped: undefined, asked: true }), "asked");
+  // A dialog on screen is what waits, whatever the session still has open.
+  assert.equal(decideBlockedReal({ screenLive: true, stillBlocked: true, asked: true }), "screen");
+  assert.equal(decideBlockedReal({ screenReadable: false, stillBlocked: true, asked: true }), false);
+  // Nothing asked, nothing on screen: herdr's word alone is still not enough.
+  assert.equal(decideBlockedReal({ screenLive: false, detectionSkipped: false, stillBlocked: true, asked: false }), false);
 });
 
 test("a blank screen is never evidence of a block", () => {
