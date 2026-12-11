@@ -73,6 +73,54 @@ export function stillBlocked(paneId, run = runHerdr) {
   return status === "blocked";
 }
 
+// Which agent Herdr detected in the pane ("claude", "codex", …).
+export function extractAgentName(payload) {
+  const roots = [payload?.result, payload?.result?.data, payload?.data, payload].filter(Boolean);
+  for (const root of roots) {
+    for (const value of [root.agent?.agent, root.pane?.agent, typeof root.agent === "string" ? root.agent : undefined]) {
+      if (typeof value === "string" && value) {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+// The pane `pane get` described, at whichever nesting this herdr puts it.
+function describedPane(payload) {
+  const roots = [payload?.result, payload?.result?.data, payload?.data, payload].filter(Boolean);
+  for (const root of roots) {
+    for (const candidate of [root.pane, root]) {
+      if (typeof candidate?.pane_id === "string") {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+// Whether an agent occupies the pane: true, false, or undefined when herdr
+// could not say. herdr 0.9.5 names the pane's agent in `agent`, and describes
+// a pane whose agent exited or was released with no `agent` and
+// `agent_status: "unknown"`. Both are looked at, and only the two together
+// mean none. A lifecycle status (idle, working, blocked, done) is only ever an
+// agent's, so a pane that has one but no `agent` still holds one: whether
+// herdr before 0.9.5 named the agent was not checked, and on one that did not,
+// reading `agent` alone would have dropped every escalation. And `unknown`
+// alone is no witness, since herdr also says it of an agent it cannot
+// classify. A failed call, or an answer that describes no pane, is not "none".
+export function paneHasAgent(paneId, run = runHerdr) {
+  const payload = herdrJson(["pane", "get", paneId], run);
+  if (!describedPane(payload)) {
+    return undefined;
+  }
+  if (extractAgentName(payload)) {
+    return true;
+  }
+  const status = extractAgentStatus(payload);
+  return Boolean(status) && status !== "unknown";
+}
+
 // Herdr 0.9.0 lets an integration own an agent's lifecycle (Pi, OMP, Kimi Code,
 // OpenCode, Kilo, MastraCode): the state comes from a hook, not from screen
 // text, and `screen_detection_skipped` says so. Undefined on older Herdr or

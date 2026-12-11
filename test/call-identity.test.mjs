@@ -361,7 +361,7 @@ test(
         now,
         run: (args) =>
           args[0] === "pane" && args[1] === "get"
-            ? { status: 0, stdout: JSON.stringify({ result: { pane: { agent_status: "blocked" } } }) }
+            ? { status: 0, stdout: JSON.stringify({ result: { pane: { agent: "claude", agent_status: "blocked", pane_id: "w75:p7" } } }) }
             : { status: 0, stdout: JSON.stringify({ result: { agents: [] } }) },
         readScreen: () => NARROW,
         settings: roleSettings({ MAIN_AGENT_NAME: "drover" }),

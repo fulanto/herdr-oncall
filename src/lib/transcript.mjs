@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { envFlag } from "./config.mjs";
 import { blockedSnippet, dialogQuestion } from "./format.mjs";
+import { extractAgentName, herdrJson } from "./herdr.mjs";
 import { runHerdr, sleep } from "./paths.mjs";
 
 // A done ping carries the agent's last answer, and the agent's own session
@@ -37,31 +38,6 @@ export function extractAgentSession(payload) {
     }
   }
   return undefined;
-}
-
-// Which agent Herdr detected in the pane ("claude", "codex", …).
-export function extractAgentName(payload) {
-  const roots = [payload?.result, payload?.result?.data, payload?.data, payload].filter(Boolean);
-  for (const root of roots) {
-    for (const value of [root.agent?.agent, root.pane?.agent, typeof root.agent === "string" ? root.agent : undefined]) {
-      if (typeof value === "string" && value) {
-        return value;
-      }
-    }
-  }
-  return undefined;
-}
-
-function herdrJson(args, run) {
-  const result = run(args);
-  if (result?.error || result?.status !== 0 || !result?.stdout?.trim()) {
-    return undefined;
-  }
-  try {
-    return JSON.parse(result.stdout);
-  } catch {
-    return undefined;
-  }
 }
 
 // The pane's process group leader first, then every foreground process: an

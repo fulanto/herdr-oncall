@@ -11,6 +11,7 @@ import {
   escalationText,
   lookupAgentByName,
   modeEnabled,
+  paneHasAgent,
   paneStatePath,
   panelAvailable,
   panelFocus,
@@ -162,6 +163,30 @@ function currentStatus(paneId, run) {
   return currentPaneStatus(paneId, run);
 }
 
+// An escalation is about an agent stopped at a dialog nobody answered. Once
+// that agent has exited or been released, the pane is back to its shell and
+// nothing in it can be waiting, whatever the screen reads as or the session
+// says: a released worker's shell still showed the command line that had
+// started it (`--permission-mode …`), the screen reading took that for a
+// dialog, its clock started over on it as "a different dialog", and the shell
+// was escalated, and again each time it changed. Asked twice, a moment apart,
+// as a read without the dialog is: a dropped record does not come back, since
+// the hook arms again only on a new `blocked`. A pane get that fails says
+// nothing either way.
+async function agentGone(paneId, { run, wait, recheckMs }) {
+  if (paneHasAgent(paneId, run) !== false) {
+    return false;
+  }
+  await wait(recheckMs);
+  return paneHasAgent(paneId, run) === false;
+}
+
+// What the pane holds now: no agent at all ({ kind: "agentless" }), or what
+// observe sees on it.
+async function look(record, pass) {
+  return (await agentGone(record.paneId, pass)) ? { kind: "agentless" } : observe(record, pass);
+}
+
 function label(record) {
   return `${record.role} · ${record.name} · ${record.where || record.paneId}`;
 }
@@ -232,12 +257,14 @@ function viewOfScreen(record, view, screen, run) {
 }
 
 // The panel closes when no dialog is left on screen (twice in a row), not when
-// the dialog is merely redrawn. A question asked by message (`asked`) draws no
-// dialog and is off the screen once its turn ends: its panel stays until a
-// message has answered the question.
-function panelArgs(record, view, { readScreen, state }) {
+// the dialog is merely redrawn, and when no agent is left in the pane, where
+// nothing can be waiting whatever the shell reads as. A question asked by
+// message (`asked`) draws no dialog and is off the screen once its turn ends:
+// its panel stays until a message has answered the question.
+function panelArgs(record, view, { readScreen, state, run }) {
   let gone = 0;
-  const stillUp = (screen) => (view.asked ? state(view.call) !== "answered" : screenHasLiveDialog(screen));
+  const stillUp = (screen) =>
+    paneHasAgent(record.paneId, run) !== false && (view.asked ? state(view.call) !== "answered" : screenHasLiveDialog(screen));
   return {
     paneId: record.paneId,
     title: view.title,
@@ -275,7 +302,7 @@ export async function escalationPanel(
     where,
     reopens: PANEL_REOPENS,
     show: async (view) => {
-      const result = await show(panelArgs(record, view, { readScreen, state }));
+      const result = await show(panelArgs(record, view, { readScreen, state, run }));
       if (result.kind === "button" || result.kind === "text") {
         return { outcome: "answered", typed: panelTyped(view.options, result) };
       }
@@ -308,6 +335,9 @@ function questionByMessage(paneId, record, seen, asked) {
 function clearedBecause(seen, { byMessage, question }) {
   if (seen.kind === "closed") {
     return "pane closed";
+  }
+  if (seen.kind === "agentless") {
+    return "agent gone";
   }
   if (byMessage) {
     return question ? undefined : "question answered";
@@ -398,7 +428,7 @@ function countAfresh(paneId, record, seen, question, { now, screenCall, log }) {
 // One armed dialog. Returns what became of it.
 async function checkOne(paneId, record, pass) {
   const { now, log } = pass;
-  const seen = await observe(record, pass);
+  const seen = await look(record, pass);
   if (seen.kind === "unreadable") {
     return "unreadable";
   }

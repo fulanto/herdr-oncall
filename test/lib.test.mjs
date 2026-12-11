@@ -23,6 +23,7 @@ import {
   markBlockedDelay,
   notifyStatuses,
   optionKeyboard,
+  paneHasAgent,
   parseBlockedOptions,
   promptBoxAtBottom,
   readScreenSettled,
@@ -260,6 +261,28 @@ test("extractAgentStatus reads herdr pane get shapes", () => {
   assert.equal(extractAgentStatus({ result: { agent: { state: "blocked" } } }), "blocked");
   assert.equal(extractAgentStatus({ agent_status: "done" }), "done");
   assert.equal(extractAgentStatus({}), undefined);
+});
+
+// Measured on herdr 0.9.5: a pane an agent occupies names it in `agent`; once
+// the agent has exited or been released the pane is back to its shell, and
+// `pane get` has no `agent` at all, with `agent_status` "unknown". Only both
+// together mean no agent: "unknown" alone is also said of an agent herdr
+// cannot classify, and a herdr that does not name the agent in `agent` still
+// gives a lifecycle status for one.
+test("paneHasAgent: the agent pane get names, none once it left, and no answer is not none", () => {
+  const answer = (pane) => () => ({ status: 0, stdout: JSON.stringify({ id: "cli:pane:get", result: { pane, type: "pane_info" } }) });
+  assert.equal(paneHasAgent("w1:p1", answer({ agent: "claude", agent_status: "working", pane_id: "w1:p1" })), true);
+  assert.equal(paneHasAgent("w1:p1", answer({ agent: "codex", agent_status: "unknown", pane_id: "w1:p1" })), true);
+  assert.equal(paneHasAgent("w1:p2", answer({ agent_status: "unknown", pane_id: "w1:p2" })), false);
+  assert.equal(paneHasAgent("w1:p2", answer({ pane_id: "w1:p2" })), false);
+  // No `agent`, but a status only an agent has.
+  assert.equal(paneHasAgent("w1:p1", answer({ agent_status: "blocked", pane_id: "w1:p1" })), true);
+  assert.equal(paneHasAgent("w1:p1", answer({ agent_status: "idle", pane_id: "w1:p1" })), true);
+  // No pane described, or no answer: nothing is known about the pane.
+  assert.equal(paneHasAgent("w1:p2", () => ({ status: 0, stdout: JSON.stringify({ result: {} }) })), undefined);
+  assert.equal(paneHasAgent("w1:p2", () => ({ status: 0, stdout: "not json" })), undefined);
+  assert.equal(paneHasAgent("w1:p2", () => ({ status: 1, stdout: "", stderr: '{"error":{"code":"pane_not_found"}}' })), undefined);
+  assert.equal(paneHasAgent("w1:p2", () => ({ error: new Error("spawn herdr ENOENT") })), undefined);
 });
 
 test("a newer blocked wait supersedes an older one", () => {

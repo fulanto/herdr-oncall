@@ -1,0 +1,36 @@
+claude --model 'opus[1m]' --effort xhigh --permission-mode acceptEdits --name worker
+-sample-task-demo --add-dir /Users/someone/.drover/sample-task-demo
+➜  task-sample-task-demo-deploy claude --model 'opus[1m]' --effort xhigh --permissio
+n-mode acceptEdits --name worker-sample-task-demo --add-dir /Users/someone/.drover/s
+ample-task-demo
+
+Resume this session with:
+claude --resume 00000000-0000-4000-8000-000000000001
+➜  task-sample-task-demo-deploy git:(task/sample-task-demo-deploy) ✗ claude --model
+'opus[1m]' --effort xhigh --permission-mode acceptEdits --name worker-sample-task-de
+mo --add-dir /Users/someone/.drover/sample-task-demo --resume 00000000-0000-4000-800
+0-000000000001
+
+Resume this session with:
+claude --resume 00000000-0000-4000-8000-000000000001
+➜  task-sample-task-demo-deploy git:(task/sample-task-demo-deploy) ✗ claude --model
+'opus[1m]' --effort xhigh --permission-mode acceptEdits --name worker-sample-task-de
+mo --add-dir /Users/someone/.drover/sample-task-demo
+
+Resume this session with:
+claude --resume 00000000-0000-4000-8000-000000000002
+➜  task-sample-task-demo-deploy git:(task/sample-task-demo-deploy) ✗ claude --model
+'opus[1m]' --effort xhigh --permission-mode acceptEdits --name worker-sample-task-de
+mo --add-dir /Users/someone/.drover/sample-task-demo --resume 00000000-0000-4000-800
+0-000000000002
+
+Resume this session with:
+claude --resume 00000000-0000-4000-8000-000000000002
+➜  task-sample-task-demo-deploy git:(task/sample-task-demo-deploy) ✗ claude --model
+'opus[1m]' --effort xhigh --permission-mode acceptEdits --name worker-sample-task-de
+mo --add-dir /Users/someone/.drover/sample-task-demo --resume 00000000-0000-4000-800
+0-000000000002
+
+Resume this session with:
+claude --resume 00000000-0000-4000-8000-000000000002
+➜  task-sample-task-demo-deploy git:(task/sample-task-demo-deploy) ✗

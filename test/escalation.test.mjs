@@ -54,16 +54,24 @@ function withState(body) {
 }
 
 // The poller's view of the world, all of it fake: what each pane shows, which
-// panes exist, what was pinged and what was logged.
-function world({ screens, closed = [], mainKind = "claude", status = "blocked" }) {
+// panes exist, which of them an agent has left, what was pinged and what was
+// logged. `pane get` answers as herdr 0.9.5 does: a pane an agent occupies
+// names it in `agent`, and one whose agent exited or was released is back to
+// its shell, with no `agent` and an `unknown` status.
+function world({ screens, closed = [], agentless = [], mainKind = "claude", status = "blocked" }) {
   const pinged = [];
   const panels = [];
   const lines = [];
+  const noAgent = typeof agentless === "function" ? agentless : (paneId) => agentless.includes(paneId);
   const run = (args) => {
     if (args[0] === "pane" && args[1] === "get") {
-      return closed.includes(args[2])
-        ? { status: 1, stdout: "", stderr: '{"error":{"code":"pane_not_found","message":"pane not found"}}' }
-        : { status: 0, stdout: JSON.stringify({ result: { pane: { agent_status: typeof status === "function" ? status() : status } } }) };
+      if (closed.includes(args[2])) {
+        return { status: 1, stdout: "", stderr: '{"error":{"code":"pane_not_found","message":"pane not found"}}' };
+      }
+      const pane = noAgent(args[2])
+        ? { agent_status: "unknown", pane_id: args[2] }
+        : { agent: "claude", agent_status: typeof status === "function" ? status() : status, pane_id: args[2] };
+      return { status: 0, stdout: JSON.stringify({ id: "cli:pane:get", result: { pane, type: "pane_info" } }) };
     }
     if (args[0] === "agent" && args[1] === "list") {
       return {
@@ -362,6 +370,108 @@ test(
 );
 
 // ---------------------------------------------------------------------------
+// The agent has left the pane: it exited, or drover released it, and the pane
+// is back to its shell. Nothing can be waiting there any more, whatever the
+// screen seems to show. Seen live: a released worker's shell still showed the
+// command line that had started it (`--permission-mode …`), the screen reading
+// took that for a dialog, the record's clock started over on it as "a
+// different dialog", and the shell was escalated ten minutes later, and again
+// each time the screen changed.
+
+const SHELL = screenFixture("shell-after-agent-exit");
+
+test(
+  "an agent that left its pane takes its escalation with it, though its shell reads like a dialog",
+  withState(async () => {
+    // The premise: the screen alone cannot tell.
+    assert.equal(screenHasLiveDialog(SHELL), true);
+    const t0 = 10_000_000;
+    // Armed on the shell's own fingerprint, as the record was once its clock
+    // had started over on it.
+    arm("w7R:p2", "worker", "api-docs", SHELL, t0);
+    // A question asked by message, which the session still calls open: with
+    // no agent left there is nobody to answer it either.
+    armAsked(t0);
+    const w = world({ screens: { "w7R:p2": SHELL, "w7Q:p1": "➜  repo git:(main) ✗" }, agentless: ["w7R:p2", "w7Q:p1"] });
+    const outcomes = await w.pass(t0 + 11 * MINUTE, { panelReady: true, asked: () => QUESTION });
+    assert.deepEqual(outcomes, [
+      { paneId: "w7R:p2", outcome: "cleared" },
+      { paneId: "w7Q:p1", outcome: "cleared" },
+    ]);
+    assert.ok(w.lines.includes("escalation cleared · worker · api-docs · repo · api-docs · agent gone"));
+    assert.ok(w.lines.includes("escalation cleared · worker · cx-ask · repo · cx-ask · agent gone"));
+    assert.equal(w.pinged.length, 0);
+    assert.equal(w.panels.length, 0);
+    assert.deepEqual(readEscalations(), {});
+  }),
+);
+
+test(
+  "an escalation already sent is cleared, not counted afresh, once its agent has left and the screen changed",
+  withState(async () => {
+    const t0 = 10_500_000;
+    arm("w7R:p2", "worker", "api-docs", DIALOG, t0);
+    const screens = { "w7R:p2": DIALOG };
+    const gone = [];
+    const w = world({ screens, agentless: gone });
+    assert.deepEqual(await w.pass(t0 + 10 * MINUTE), [{ paneId: "w7R:p2", outcome: "pinged" }]);
+    assert.ok(readEscalations()["w7R:p2"].escalatedAt);
+    // Answered by the orchestrator after all; the worker finished and was released.
+    screens["w7R:p2"] = SHELL;
+    gone.push("w7R:p2");
+    assert.deepEqual(await w.pass(t0 + 11 * MINUTE), [{ paneId: "w7R:p2", outcome: "cleared" }]);
+    assert.ok(w.lines.includes("escalation cleared · worker · api-docs · repo · api-docs · agent gone"));
+    assert.ok(!w.lines.some((line) => line.startsWith("escalation reset")));
+    assert.deepEqual(readEscalations(), {});
+    // Nothing comes due later, however long the shell stays.
+    assert.deepEqual(await w.pass(t0 + 22 * MINUTE), []);
+    assert.equal(w.pinged.length, 1);
+  }),
+);
+
+test(
+  "one pane get without an agent is asked again, and one that fails is no evidence at all",
+  withState(async () => {
+    const t0 = 10_700_000;
+    arm("w7R:p2", "worker", "api-docs", DIALOG, t0);
+    // No agent named on the first read only: believed no more than one read
+    // without the dialog is.
+    let gets = 0;
+    const once = world({ screens: { "w7R:p2": DIALOG }, agentless: () => gets++ === 0 });
+    assert.deepEqual(await once.pass(t0 + MINUTE), [{ paneId: "w7R:p2", outcome: "waiting" }]);
+    assert.equal(readEscalations()["w7R:p2"].startedAt, t0);
+    // herdr answered with an error: the screen decides, as it always did.
+    const failing = world({ screens: { "w7R:p2": DIALOG } });
+    const run = (args) =>
+      args[0] === "pane" && args[1] === "get"
+        ? { status: 1, stdout: "", stderr: '{"error":{"code":"request_failed","message":"timed out"}}' }
+        : { status: 0, stdout: "" };
+    assert.deepEqual(await failing.pass(t0 + 10 * MINUTE, { run }), [{ paneId: "w7R:p2", outcome: "pinged" }]);
+  }),
+);
+
+// Whether herdr before 0.9.5 named the agent in `pane get` was not checked. A
+// pane described with no `agent` but with a status only an agent has is one an
+// agent is in: were it read as agentless, such a herdr would have every
+// escalation dropped, silently.
+test(
+  "a pane get with no agent named but a lifecycle status keeps its escalation, and it comes due",
+  withState(async () => {
+    const t0 = 10_800_000;
+    arm("w7R:p2", "worker", "api-docs", DIALOG, t0);
+    const w = world({ screens: { "w7R:p2": DIALOG } });
+    const run = (args) =>
+      args[0] === "pane" && args[1] === "get"
+        ? { status: 0, stdout: JSON.stringify({ result: { pane: { agent_status: "blocked", pane_id: args[2] }, type: "pane_info" } }) }
+        : { status: 0, stdout: "" };
+    assert.deepEqual(await w.pass(t0 + 5 * MINUTE, { run }), [{ paneId: "w7R:p2", outcome: "waiting" }]);
+    assert.deepEqual(await w.pass(t0 + 10 * MINUTE, { run }), [{ paneId: "w7R:p2", outcome: "pinged" }]);
+    assert.equal(w.pinged.length, 1);
+    assert.ok(!w.lines.some((line) => line.includes("agent gone")));
+  }),
+);
+
+// ---------------------------------------------------------------------------
 // The escalation's desktop panel (no phone paired), with nobody at it: `clicks`
 // is what each showing of the panel hands back, `delivered` what deliverReply
 // makes of each answer. Returns what was shown, what was delivered, the log.
@@ -508,6 +618,25 @@ test(
     assert.equal(until(), false, "and seeing it again starts the count over");
     screens["w7M:p1"] = ANSWERED;
     assert.equal(until(), false);
+    assert.equal(until(), "moved-on");
+  }),
+);
+
+test(
+  "the escalation's panel closes once its agent has left the pane, though the shell reads like a dialog",
+  withState(async () => {
+    const t0 = 11_450_000;
+    arm("w7M:p1", "worker", "api-e2e", DIALOG, t0);
+    const screens = { "w7M:p1": DIALOG };
+    const gone = [];
+    const w = world({ screens, agentless: gone });
+    await w.pass(t0 + 10 * MINUTE, { channels: [], panelReady: true });
+    const { opened } = await panelWith(w.panels[0], [], []);
+    const { until } = opened[0];
+    assert.equal(until(), false, "the dialog is up");
+    screens["w7M:p1"] = SHELL;
+    gone.push("w7M:p1");
+    assert.equal(until(), false, "one read is not a verdict");
     assert.equal(until(), "moved-on");
   }),
 );
