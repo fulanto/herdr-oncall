@@ -415,13 +415,26 @@ test("each dialog on screen says how words get into it, and one nobody measured 
   }
 });
 
+test("» marks a prompt at the left edge when followed by whitespace or the end of the line", () => {
+  assert.equal(promptBoxAtBottom("»"), true);
+  assert.equal(promptBoxAtBottom("❯ "), true);
+  assert.equal(promptBoxAtBottom("»word"), false);
+  assert.equal(promptBoxAtBottom("  » 1. 面条"), false);
+});
+
 // Codex folds a question it asked by message out in place of its prompt box.
 test("the prompt box is the last thing on screen while Codex's question is folded, not once it is folded out", () => {
-  assert.equal(promptBoxAtBottom(screenFixture("codex-async-collapsed")), true);
-  assert.equal(promptBoxAtBottom(screenFixture("codex-async-two-collapsed")), true);
-  assert.equal(promptBoxAtBottom(screenFixture("codex-async-collapsed-draft")), true);
-  assert.equal(promptBoxAtBottom(screenFixture("codex-async-expanded")), false);
-  assert.equal(promptBoxAtBottom(screenFixture("codex-async-expanded-free")), false);
+  for (const [name, folded] of [
+    ["codex-async-collapsed", true],
+    ["codex-async-two-collapsed", true],
+    ["codex-async-collapsed-draft", true],
+    ["codex-async-expanded", false],
+    ["codex-async-expanded-free", false],
+  ]) {
+    const screen = screenFixture(name);
+    assert.equal(promptBoxAtBottom(screen), folded, name);
+    assert.equal(promptBoxAtBottom(screen.replaceAll("›", "»")), folded, name + " (»)");
+  }
 });
 
 // Codex sets its key hints as "<key> to <what it does>" items joined by " | ",

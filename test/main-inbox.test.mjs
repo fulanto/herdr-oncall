@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { dialogFingerprint, roleSettings, textParts } from "../src/lib/index.mjs";
+import { dialogFingerprint, roleSettings, stripAnsi, textParts } from "../src/lib/index.mjs";
 import { screenFixture } from "./helpers/screens.mjs";
 import {
   ABSENT_GRACE_MS,
@@ -59,6 +59,8 @@ const CODEX_DRAFT = [
   `\x1b[0m${CODEX_BG}                                                                      \x1b[0m`,
   CODEX_FOOTER,
 ].join("\n");
+const CODEX_CURRENT_EMPTY = CODEX_EMPTY.replace("›", "»");
+const CODEX_CURRENT_DRAFT = CODEX_DRAFT.replace("›", "»");
 
 const IDLE_SCREEN = ["⏺ 进度：三个编排者都在跑。", "", "────────", "❯ ", "────────", "  ⏵⏵ auto mode on"].join("\n");
 const DIALOG = [
@@ -82,6 +84,22 @@ test("the placeholder of an empty box is not a draft, typed text is", () => {
   assert.equal(inputDraft(""), "");
   // A green `38;5;2` is a colour, not SGR 2 (dim).
   assert.equal(inputDraft(claudeBox("❯ \x1b[38;5;2mgreen text\x1b[0m")), "green text");
+});
+
+test("Codex's » box ignores the dim hint and dots but keeps the typed lines", () => {
+  assert.equal(inputDraft("»"), "");
+  assert.equal(inputDraft(CODEX_CURRENT_EMPTY), "");
+  assert.equal(inputDraft(CODEX_CURRENT_DRAFT), "单行草稿");
+  assert.equal(inputDraft("» 第一行\n  第二行\n\n  footer"), "第一行\n第二行");
+  assert.equal(inputDraft("  » Ask Codex to do anything"), "Ask Codex to do anything");
+});
+
+test("a sent Codex turn above the answer is never a draft, even while the box is off screen", () => {
+  for (const marker of ["›", "»"]) {
+    const history = marker + " 已发送\n\n• 已完成\n\n";
+    assert.equal(inputDraft(history + CODEX_CURRENT_EMPTY), "");
+    assert.equal(inputDraft(history), "");
+  }
 });
 
 test("what goes in is cleaned: no control characters, newlines kept, at most 2000 characters", () => {
@@ -194,6 +212,46 @@ function recorder(name = "feishu") {
   const said = [];
   return { said, channel: { name, reply: async (text) => said.push(text), ping: async () => "om_ping" } };
 }
+
+function codexScreen(ansi) {
+  return { screen: stripAnsi(ansi), ansi };
+}
+
+test(
+  "an empty » box below an earlier › message takes a reminder immediately",
+  withState(async () => {
+    const pane = codexScreen("› 已发送\n\n• 已完成\n\n" + CODEX_CURRENT_EMPTY);
+    const herdr = mainHerdr({ main: { agent: "codex", agent_status: "idle" }, ...pane });
+    const result = await toMain("提醒一下", { channel: recorder().channel, settings: DROVER, run: herdr.run, log: () => {} });
+    assert.equal(result.delivered, true);
+    assert.deepEqual(herdr.prompts(), [[MAIN, "[飞书] 提醒一下"]]);
+    assert.deepEqual(readInbox(), []);
+  }),
+);
+
+test(
+  "a » draft holds both reminders until cleared, then each goes in once in arrival order",
+  withState(async () => {
+    const state = { main: { agent: "codex", agent_status: "idle" }, ...codexScreen(CODEX_CURRENT_DRAFT) };
+    const herdr = mainHerdr(state);
+    const { channel } = recorder();
+    const options = { settings: DROVER, run: herdr.run, log: () => {} };
+    const drain = (now) => drainInbox({ ...options, channelFor: () => channel, enabled: true, now });
+    assert.equal((await toMain("第一条", { ...options, channel, now: 1000 })).reason, "draft");
+    assert.equal((await toMain("第二条", { ...options, channel, now: 2000 })).reason, "queued");
+    assert.deepEqual(await drain(6000), { waiting: "draft" });
+    assert.deepEqual(typedInto(herdr), []);
+
+    Object.assign(state, codexScreen(CODEX_CURRENT_EMPTY));
+    assert.ok((await drain(11_000)).delivered);
+    assert.deepEqual(herdr.prompts(), [[MAIN, "[飞书] 第一条"]]);
+    Object.assign(state, codexScreen("» [飞书] 第一条\n\n• 已完成\n\n" + CODEX_CURRENT_EMPTY));
+    assert.ok((await drain(16_000)).delivered);
+    assert.deepEqual(await drain(21_000), { idle: true });
+    assert.deepEqual(herdr.prompts(), [[MAIN, "[飞书] 第一条"], [MAIN, "[飞书] 第二条"]]);
+    assert.deepEqual(readInbox(), []);
+  }),
+);
 
 test(
   "an idle main session takes the message at once, prefixed, and the turn is remembered",
@@ -949,8 +1007,9 @@ function withCodexSession(records, body) {
 
 // The main session as herdr reports it while the question waits, showing the
 // captured screen `name`.
-function askedCodex(name) {
-  return { main: { agent: "codex", agent_status: "blocked" }, session: SESSION, screen: screenFixture(name), ansi: screenFixture(name, "ansi") };
+function askedCodex(name, marker = "›") {
+  const capture = (format) => screenFixture(name, format).replaceAll("›", marker);
+  return { main: { agent: "codex", agent_status: "blocked" }, session: SESSION, screen: capture("txt"), ansi: capture("ansi") };
 }
 
 const typedInto = (herdr) => herdr.calls.filter((args) => /^send-|^prompt$/.test(args[1])).map((args) => args.join(" "));
@@ -980,7 +1039,7 @@ test(
     const herdr = mainHerdr(state);
     const chat = recorder();
     assert.equal((await toMain("顺便看下 CI", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} })).reason, "codex-busy");
-    Object.assign(state, askedCodex("codex-async-collapsed"));
+    Object.assign(state, askedCodex("codex-async-collapsed", "»"));
     const drained = await drainInbox({ channelFor: () => chat.channel, settings: DROVER, run: herdr.run, now: 6000, enabled: true, log: () => {} });
     assert.ok(drained.delivered);
     assert.deepEqual(typedInto(herdr), [asPaste("[飞书] 顺便看下 CI"), `pane send-keys ${MAIN} enter`]);
@@ -1006,7 +1065,7 @@ test(
 test(
   "a draft in the prompt box under the question holds the message as any draft does",
   withCodexSession(asks("选哪个颜色？", ["红色", "蓝色"]), async () => {
-    const herdr = mainHerdr(askedCodex("codex-async-collapsed-draft"));
+    const herdr = mainHerdr(askedCodex("codex-async-collapsed-draft", "»"));
     const chat = recorder();
     const stashed = await toMain("先别推", { channel: chat.channel, settings: DROVER, run: herdr.run, now: 1000, log: () => {} });
     assert.equal(stashed.reason, "draft");

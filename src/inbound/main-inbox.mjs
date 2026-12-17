@@ -8,6 +8,7 @@ import {
   channelPaired,
   chatPartsText,
   dialogQuestion,
+  findPromptBox,
   herdrSocket,
   lookupAgentByName,
   mainDonePlan,
@@ -269,34 +270,23 @@ function typedCell(cell) {
   return !cell.dim && !isBraille(cell.ch);
 }
 
-// The text typed into the prompt box and not sent yet, or "" for an empty box
-// (or a screen with no box on it: Claude Code's "❯" between two rules, Codex's
-// "›" in its shaded box, both the bottom-most such line on screen).
+// The text typed into the prompt box and not sent yet, or "" for an empty
+// box or a screen with no box on it.
 export function inputDraft(ansi) {
   const lines = styledLines(ansi);
   const plain = lines.map((cells) => cells.map((cell) => cell.ch).join(""));
-  let at = -1;
-  for (let i = plain.length - 1; i >= 0; i--) {
-    if (/^\s{0,2}[❯›](?:\s|$)/.test(plain[i])) {
-      at = i;
-      break;
-    }
-  }
-  if (at < 0) {
+  const box = findPromptBox(plain, 2);
+  if (!box) {
     return "";
   }
   const typed = [];
-  for (let i = at; i < lines.length; i++) {
+  for (let i = box.row; i < lines.length; i++) {
     // The box's own lines: the marker line, then lines indented under it, up
     // to the rule below (Claude Code) or the shaded blank line (Codex).
-    if (i > at && (!plain[i].trim() || isRule(plain[i]) || !/^\s{2}\S/.test(plain[i]))) {
+    if (i > box.row && (!plain[i].trim() || isRule(plain[i]) || !/^\s{2}\S/.test(plain[i]))) {
       break;
     }
-    let cells = lines[i];
-    if (i === at) {
-      const marker = cells.findIndex((cell) => cell.ch === "❯" || cell.ch === "›");
-      cells = cells.slice(marker + 1);
-    }
+    const cells = i === box.row ? lines[i].slice(box.column + 1) : lines[i];
     typed.push(
       cells
         .filter(typedCell)

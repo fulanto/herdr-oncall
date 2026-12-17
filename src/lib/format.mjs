@@ -211,24 +211,26 @@ function isCheckbox(label) {
   return /^\[.?\]\s/.test(label);
 }
 
-// Is the agent's own prompt box the last thing on this screen? Codex folds a
-// question it asked by message into two lines above the box, and folds it out
-// *in place of* the box: the same pane, the same status, and typing lands in
-// the question instead. The box is the bottom-most line that opens with the
-// prompt marker at the left edge, with none of the agent's own output below
-// it; a choice under the folded-out question is indented, and the turn the
-// user sent earlier has the agent's lines under it.
-export function promptBoxAtBottom(screen) {
-  const lines = screenLines(screen);
+// The bottom-most prompt marker after the agent's last output. A marker
+// above that output belongs to a turn the user already sent.
+export function findPromptBox(lines, maxIndent = 0) {
   for (let i = lines.length - 1; i >= 0; i--) {
     if (isTurnStart(lines[i])) {
-      return false;
+      break;
     }
-    if (/^[❯›](?:\s|$)/.test(lines[i])) {
-      return true;
+    const marker = /^(\s*)[❯›»](?:\s|$)/.exec(lines[i]);
+    if (marker && marker[1].length <= maxIndent) {
+      return { row: i, column: marker[1].length };
     }
   }
-  return false;
+  return undefined;
+}
+
+// Codex folds a question it asked by message into two lines above the box,
+// and folds it out in place of the box. Only a marker at the left edge
+// identifies the box here, since a choice in the question is indented.
+export function promptBoxAtBottom(screen) {
+  return Boolean(findPromptBox(screenLines(screen)));
 }
 
 // The dialog as the terminal drew it: where the content being approved starts,
