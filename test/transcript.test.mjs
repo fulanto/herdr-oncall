@@ -403,6 +403,7 @@ const asked = {
   }),
   accepted: (id) => ({ type: "response_item", payload: { type: "function_call_output", call_id: id, output: '{"accepted":true}' } }),
   user: (text) => ({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } }),
+  eventUser: (message) => ({ type: "event_msg", payload: { type: "user_message", message } }),
   reply: (id, item, question, answer) =>
     asked.user(
       `<send_user_message_question_reply>\n${JSON.stringify([
@@ -412,6 +413,8 @@ const asked = {
   exec: { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "x9", input: 'await tools.exec_command({cmd:"sleep 280"})' } },
   execOutput: { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "x9", output: "Script running" } },
 };
+const boardTracking = '[看板] 追踪事件（不是用户的话，按"追踪与转达"逐行处理）：EVENT orch-cleanisp-content rollup:完成 @10:37:19';
+const boardAttach = "[看板] 接上";
 const DINNER = [{ title: "晚饭吃什么？", options: ["面条", "米饭"] }];
 const TWO = [
   { title: "用哪种语言？", options: ["Rust", "Go"] },
@@ -440,6 +443,33 @@ test("a question Codex asked by message is open until the user's next message, w
     codexAskedCalls([...turn, asked.call("q2", TWO), asked.accepted("q2")]).map((call) => call.id),
     ["q1", "q2"],
   );
+});
+
+test("board tracking and attach messages do not answer a Codex question", () => {
+  const turn = [codex.started, asked.call("q-board", DINNER), asked.accepted("q-board")];
+  const open = [{ id: "q-board", name: "request_user_input_async", input: { questions: DINNER }, waits: "message" }];
+  assert.deepEqual(codexAskedCalls([...turn, asked.user(boardTracking)]), open);
+  assert.deepEqual(codexAskedCalls([...turn, { type: "event_msg", payload: { type: "user_message", message: boardAttach } }]), open);
+  assert.deepEqual(codexAskedCalls([...turn, asked.user("")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, asked.eventUser("")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, asked.user("[看板] 收尾：orch-cleanisp-content")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, asked.user("[飞书] 暂不推送")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, asked.user("[看板] 追踪事件：请人工确认")]), []);
+  assert.deepEqual(codexAskedCalls([...turn, asked.user("[飞书] 接上")]), []);
+});
+
+test("board automation leaves the question card usable until a real answer", async () => {
+  await withHome(async (home) => {
+    const file = join(home, "rollout-board-card.jsonl");
+    const call = { agent: "codex", file, id: "q-card", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" };
+    const turn = [codex.started, asked.call("q-card", DINNER), asked.accepted("q-card")];
+    writeFileSync(file, jsonl([...turn, asked.user(boardTracking)]));
+    assert.equal(callState(call), "open");
+    appendFileSync(file, jsonl([asked.eventUser(boardAttach)]));
+    assert.equal(callState(call), "open");
+    appendFileSync(file, jsonl([asked.user("[飞书] 暂不推送")]));
+    assert.equal(callState(call), "answered");
+  });
 });
 
 test("a question asked by message is never taken for the dialog on screen", () => {

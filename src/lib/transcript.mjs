@@ -470,15 +470,11 @@ export function claudeChatAnswer(records, { text, after } = {}) {
 // `task_started` first means the task ended without completing.
 export function codexChatAnswer(records, { text, after } = {}) {
   const start = records.findIndex((record) => {
-    const payload = record?.payload ?? {};
-    const isUser =
-      (record?.type === "response_item" && payload.type === "message" && payload.role === "user") ||
-      (record?.type === "event_msg" && payload.type === "user_message");
-    if (!isUser || !notBefore(record, after)) {
+    const userText = codexUserMessageText(record);
+    if (!codexUserMessage(record, userText) || !notBefore(record, after)) {
       return false;
     }
-    const texts = payload.type === "user_message" ? [String(payload.message ?? "")] : blockTexts(payload.content);
-    return carries(texts, text);
+    return carries([userText], text);
   });
   if (start < 0) {
     return { state: "missing" };
@@ -588,13 +584,38 @@ export function claudePendingCalls(records, { sidechain = false } = {}) {
 // together) or whatever is sent from the prompt box. So this one call is open
 // until the user's next message, not until its output (codexAskedCalls).
 const CODEX_ASKS_BY_MESSAGE = "request_user_input_async";
+// Drover's wake-up messages are recorded by Codex as user messages even though
+// nobody answered the question. Match only the two generated forms. A bare
+// `[看板]` prefix stays a real board action such as 收尾 or 全部收尾.
+const BOARD_ATTACH_MESSAGE = "[看板] 接上";
+const BOARD_TRACKING_PREFIX = '[看板] 追踪事件（不是用户的话，按"追踪与转达"逐行处理）：';
 
-function codexUserMessage(record) {
+function codexUserMessageText(record) {
   const payload = record?.payload ?? {};
-  return (
-    (record?.type === "response_item" && payload.type === "message" && payload.role === "user") ||
-    (record?.type === "event_msg" && payload.type === "user_message")
-  );
+  if (record?.type === "response_item" && payload.type === "message" && payload.role === "user") {
+    return blockTexts(payload.content).join("");
+  }
+  if (record?.type === "event_msg" && payload.type === "user_message") {
+    return typeof payload.message === "string" ? payload.message : "";
+  }
+  return undefined;
+}
+
+function isBoardAutomationMessage(text) {
+  const message = String(text ?? "");
+  if (message === BOARD_ATTACH_MESSAGE) {
+    return true;
+  }
+  if (!message.startsWith(BOARD_TRACKING_PREFIX)) {
+    return false;
+  }
+  const events = message.slice(BOARD_TRACKING_PREFIX.length).split("；");
+  return events.every((event) => /^EVENT .+ @\d{2}:\d{2}:\d{2}$/.test(event));
+}
+
+function codexUserMessage(record, text) {
+  const messageText = typeof text === "string" ? text : codexUserMessageText(record);
+  return messageText !== undefined && !isBoardAutomationMessage(messageText);
 }
 
 function codexCallInput(payload) {
@@ -973,7 +994,7 @@ function askedCallState(call, records) {
   if (at < 0) {
     return "unknown";
   }
-  return records.slice(at + 1).some(codexUserMessage) ? "answered" : "open";
+  return records.slice(at + 1).some((record) => codexUserMessage(record)) ? "answered" : "open";
 }
 
 function codexCallState(call, records) {

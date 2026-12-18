@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,8 +15,9 @@ import {
   rememberOutbound,
   replyFingerprint,
   resolveReplyTarget,
+  usableCardFor,
 } from "../src/inbound/reply.mjs";
-import { dialogFingerprint } from "../src/lib/index.mjs";
+import { callState, dialogFingerprint } from "../src/lib/index.mjs";
 import { screenFixture } from "./helpers/screens.mjs";
 import { pane, typed } from "./helpers/pane.mjs";
 
@@ -966,6 +967,12 @@ test("words for Claude Code's checkbox question are its free answer, submitted",
 });
 
 const ASKED_CALL = { agent: "codex", file: "/sessions/rollout-1.jsonl", id: "call_1", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" };
+const codexQuestionRecord = (id) => ({
+  type: "response_item",
+  payload: { type: "function_call", name: "request_user_input_async", call_id: id, arguments: JSON.stringify({ questions: [{ title: "发布收录调整", options: ["上线", "暂不推送"] }] }) },
+});
+const codexQuestionAccepted = (id) => ({ type: "response_item", payload: { type: "function_call_output", call_id: id, output: '{"accepted":true}' } });
+const jsonl = (records) => `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
 const WEEKEND = { call: ASKED_CALL, questions: [{ title: "周末去哪？", options: ["爬山", "看海"], text: "周末去哪？\n\n1. 爬山\n2. 看海" }] };
 const STACK = {
   call: ASKED_CALL,
@@ -1176,6 +1183,45 @@ function questionCard(asked, extra = {}) {
     ...extra,
   };
 }
+
+test("automatic board messages leave the Codex question card usable", async () => {
+  await withStateDir(async () => {
+    const file = join(process.env.HERDR_PLUGIN_STATE_DIR, "rollout-board-card.jsonl");
+    const call = { agent: "codex", file, id: "q-card", name: "request_user_input_async", asks: true, sidechain: false, waits: "message" };
+    const tracking = '[看板] 追踪事件（不是用户的话，按"追踪与转达"逐行处理）：EVENT orch-cleanisp-content rollup:完成 @10:37:19';
+    writeFileSync(
+      file,
+      [
+        { type: "event_msg", payload: { type: "task_started", turn_id: "t" } },
+        codexQuestionRecord("q-card"),
+        codexQuestionAccepted("q-card"),
+        { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: tracking }] } },
+        { type: "event_msg", payload: { type: "user_message", message: "[看板] 接上" } },
+      ].map((record) => JSON.stringify(record)).join("\n") + "\n",
+    );
+    rememberOutbound(questionCard(WEEKEND, { messageId: "auto-card", call }));
+    assert.ok(usableCardFor("w8:p1", "q-card", { state: callState, now: 1000 }));
+
+    const calls = [];
+    const sent = [];
+    const tap = await handleTelegramUpdate(
+      tapOn("auto-card", "2"),
+      cardDeps(calls, sent, { screen: screenFixture("codex-async-collapsed"), ansi: screenFixture("codex-async-collapsed", "ansi") }, { callState, askedQuestion: () => ({ ...WEEKEND, call }) }),
+    );
+    assert.equal(tap.ok, true);
+    assert.equal(lookupOutbound("auto-card").spent, "sent");
+
+    const realCall = { ...call, id: "q-real" };
+    appendFileSync(file, jsonl([codexQuestionRecord(realCall.id), codexQuestionAccepted(realCall.id)]));
+    rememberOutbound(questionCard(WEEKEND, { messageId: "real-card", call: realCall }));
+    assert.ok(usableCardFor("w8:p1", realCall.id, { state: callState, now: 1000 }));
+    appendFileSync(
+      file,
+      `${JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "[飞书] 暂不推送" }] } })}\n`,
+    );
+    assert.equal(usableCardFor("w8:p1", realCall.id, { state: callState, now: 1000 }), undefined);
+  });
+});
 
 function cardDeps(calls, sent, state, extra = {}) {
   return {
